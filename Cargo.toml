@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["program", "sdk/rust", "crank"]
+default-members = ["program", "sdk/rust", "crank"]
+
+[workspace.package]
+version = "0.1.0"
+license = "MIT"
+edition = "2024"
+
+[workspace.dependencies]
+epoch-stakes-program = { path = "program", default-features = false, features = ["no-entrypoint"] }
+epoch-stakes-sdk = { path = "sdk/rust" }
+
+solana-commitment-config = "3.1"
+solana-instruction = "4"
+solana-keypair = "4"
+solana-message = "5"
+solana-pubkey = "4"
+solana-rpc-client = "=4.4.2"
+solana-rpc-client-api = "=4.4.2"
+solana-signature = "3"
+solana-signer = "4"
+solana-transaction = "5"
+
+[profile.release]
+overflow-checks = true

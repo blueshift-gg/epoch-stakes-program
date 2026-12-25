@@ -1,0 +1,71 @@
+# Keeps the epoch stakes sets current on devnet and mainnet.
+#
+# Each run is idempotent: if `current` already holds the clock epoch it only
+# does a few RPC reads. Epochs last ~2 days, so a 30-minute schedule publishes
+# each new set within ~30 minutes of the boundary (GitHub may delay scheduled
+# runs under load; that only delays the update).
+#
+# Required secrets, per cluster (Settings > Secrets and variables > Actions):
+#   DEVNET_RPC_URL,  DEVNET_CRANK_KEYPAIR    - RPC endpoint; fee payer as a JSON byte array
+#   MAINNET_RPC_URL, MAINNET_CRANK_KEYPAIR
+# Optional variables:
+#   MAINNET_PRIORITY_FEE - micro-lamports per CU
+#   QUOTE_BATCH          - addresses per quote simulation (default 120)
+#
+# Building the list simulates one `quote` per 120 candidate vote accounts in
+# 4 KiB v1 transactions (about 7 on mainnet), falling back to 32 per v0
+# transaction on clusters that don't accept v1.
+name: crank
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  crank:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cluster: devnet
+            rpc_secret: DEVNET_RPC_URL
+            keypair_secret: DEVNET_CRANK_KEYPAIR
+            priority_fee_var: DEVNET_PRIORITY_FEE
+          - cluster: mainnet
+            rpc_secret: MAINNET_RPC_URL
+            keypair_secret: MAINNET_CRANK_KEYPAIR
+            priority_fee_var: MAINNET_PRIORITY_FEE
+    name: crank (${{ matrix.cluster }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: crank-${{ matrix.cluster }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: sdk/ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/ts/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Crank
+        env:
+          RPC_URL: ${{ secrets[matrix.rpc_secret] }}
+          CRANK_KEYPAIR: ${{ secrets[matrix.keypair_secret] }}
+          PRIORITY_FEE: ${{ vars[matrix.priority_fee_var] }}
+          QUOTE_BATCH: ${{ vars.QUOTE_BATCH }}
+        run: |
+          if [ -z "$RPC_URL" ] || [ -z "$CRANK_KEYPAIR" ]; then
+            echo "::warning::${{ matrix.cluster }} secrets not configured; skipping"
+            exit 0
+          fi
+          node dist/bin/crank.js

@@ -1,0 +1,35 @@
+[package]
+name = "epoch-stakes-program"
+# Spelled out rather than inherited: Codama's manifest loader (build.rs)
+# can't resolve `*.workspace = true`.
+version = "0.1.0"
+license = "MIT"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+# Build without the program entrypoint, for use as a library (e.g. the SDK).
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12.0", default-features = false, features = ["cpi", "account-resize"] }
+pinocchio-system = "0.7.1"
+solana-address = { version = "2.10", features = ["decode", "sha2"] }
+codama-macros = "1.0"
+
+[build-dependencies]
+codama = "1.0"
+
+[dev-dependencies]
+mollusk-svm = "0.18.1"
+solana-account = "5"
+solana-instruction = "4"
+solana-program-error = "3"
+solana-pubkey = { version = "4", features = ["curve25519"] }
+serde_json = "1"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(target_os, values("solana"))']

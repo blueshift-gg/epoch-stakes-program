@@ -1,0 +1,42 @@
+{
+  "name": "epoch-stakes-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript SDK for the epoch stakes program: decode stake sets, build and publish updates",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "epoch-stakes-crank": "./dist/bin/crank.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "generate": "node scripts/generate.mjs",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "crank": "tsx src/bin/crank.ts"
+  },
+  "dependencies": {
+    "@solana-program/compute-budget": "^0.20.0",
+    "@solana-program/loader-v3": "^0.8.0",
+    "@solana-program/system": "^0.16.0",
+    "@solana/kit": "^8.7.0"
+  },
+  "devDependencies": {
+    "@codama/renderers-js": "^2.9.1",
+    "@types/node": "^26.6.0",
+    "codama": "^1.11.1",
+    "tsx": "^4.23.0",
+    "typescript": "^7.1.0",
+    "vitest": "^5.1.0"
+  }
+}
