@@ -120,13 +120,19 @@ impl<'a> Update<'a> {
     }
 
     /// Copy `current` into `previous` if it holds the set for `epoch - 1`.
-    /// Otherwise zero `previous`, which marks it
-    /// invalid (`count == 0`).
+    /// Otherwise zero `previous`, which marks it invalid (`count == 0`).
+    ///
+    /// Bytes past a state account's used region are always zero (accounts
+    /// start zeroed, resizing zero-extends, and every write clears what it
+    /// no longer uses), so only `previous`'s old used region needs clearing.
+    /// That keeps the cost proportional to the entry count, however large
+    /// someone has grown the account.
     fn rotate(current: &[u8], previous: &mut [u8], epoch: u64) -> ProgramResult {
         let stored = EpochStakes::from_bytes(current)?;
+        let old_used = used_len(previous)?;
 
         if stored.count == 0 || stored.epoch + 1 != epoch {
-            previous.fill(0);
+            previous[..old_used].fill(0);
             return Ok(());
         }
 
@@ -135,7 +141,9 @@ impl<'a> Update<'a> {
             return Err(Error::AccountTooSmall.into());
         }
         previous[..used].copy_from_slice(&current[..used]);
-        previous[used..].fill(0);
+        if old_used > used {
+            previous[used..old_used].fill(0);
+        }
         Ok(())
     }
 
@@ -158,6 +166,7 @@ impl<'a> Update<'a> {
         }
 
         let n = addresses.len() / 32;
+        let old_used = used_len(data)?;
         let (header, body) = data.split_at_mut(HEADER_LEN);
         let (stakes, rest) = body.split_at_mut(n * 8);
         let (stored_addresses, tail) = rest.split_at_mut(n * 32);
@@ -191,7 +200,11 @@ impl<'a> Update<'a> {
         }
 
         stored_addresses.copy_from_slice(addresses);
-        tail.fill(0);
+        // Clear whatever the old set used beyond the new one (see `rotate`).
+        let new_used = HEADER_LEN + n * ENTRY_LEN;
+        if old_used > new_used {
+            tail[..old_used - new_used].fill(0);
+        }
 
         // Every target is <= total and `sum == total`, so all were crossed.
         // `n <= MAX_ENTRIES`, so the count and every index fit in a u16.
@@ -204,6 +217,16 @@ impl<'a> Update<'a> {
         header.ag_fast_index = quorum.crossed_at[AG_FAST];
         Ok(())
     }
+}
+
+/// The length of a state account's used region, from its header. Everything
+/// past it is zero.
+fn used_len(data: &[u8]) -> Result<usize, ProgramError> {
+    let used = EpochStakes::from_bytes(data)?.used_len();
+    if used > data.len() {
+        return Err(Error::AccountTooSmall.into());
+    }
+    Ok(used)
 }
 
 fn check_state_account(account: &AccountView, expected: &Address) -> ProgramResult {

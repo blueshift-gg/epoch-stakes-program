@@ -524,3 +524,42 @@ fn rejects_state_account_as_its_own_address_list() {
         println!("aliased list {alias}: {:?}", r.program_result);
     }
 }
+
+/// `grow` is permissionless, so anyone can grow the state accounts to the
+/// 10 MiB maximum. Update must cost the same as with right-sized accounts
+/// (it only clears the old used region), and must still leave every byte
+/// past the used region zero as sets shrink, rotate and are invalidated.
+#[test]
+fn bloated_accounts_cost_the_same() {
+    const BLOATED: usize = 10 * 1024 * 1024;
+
+    fn assert_zero_past_used(data: &[u8]) {
+        let count = u16::from_le_bytes([data[16], data[17]]) as usize;
+        let used = H + count * program::ENTRY_LEN;
+        assert!(data[used..].iter().all(|b| *b == 0), "stale bytes past the used region");
+    }
+
+    let sets: Vec<_> = [20usize, 7, 3, 3].iter().map(|n| validators(*n)).collect();
+    // Epoch 13 is skipped, so the last update invalidates `previous`.
+    let epochs = [10u64, 11, 12, 14];
+
+    let mut bloated = Env::new(epochs[0], &sets[0], BLOATED);
+    let mut sized = Env::new(epochs[0], &sets[0], H + 20 * program::ENTRY_LEN);
+    for (epoch, set) in epochs.iter().zip(&sets) {
+        let sorted = addrs(&canonical(set));
+        let mut cu = [0; 2];
+        for (env, cu) in [&mut bloated, &mut sized].into_iter().zip(&mut cu) {
+            env.mollusk.sysvars_mut().clock.epoch = *epoch;
+            env.mollusk.epoch_stake = set.iter().cloned().collect();
+            let (r, used) = env.update(&sorted);
+            assert_eq!(r, ProgramResult::Success);
+            *cu = used;
+        }
+        assert_zero_past_used(&bloated.current.data);
+        assert_zero_past_used(&bloated.previous.data);
+        assert_eq!(bloated.current.data[..sized.current.data.len()], sized.current.data[..]);
+        assert_eq!(bloated.previous.data[..sized.previous.data.len()], sized.previous.data[..]);
+        assert!(cu[0] <= cu[1] + 100, "epoch {epoch}: bloated {} CU vs sized {} CU", cu[0], cu[1]);
+    }
+    assert!(bloated.previous.data.iter().all(|b| *b == 0));
+}
