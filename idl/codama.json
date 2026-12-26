@@ -70,13 +70,67 @@
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "entries",
+              "name": "stakes",
               "docs": [
-                "`stakes: [u64 LE; count]` (descending), then `addresses: [Address; count]`",
-                "in the same order, then zero padding to the end of the account."
+                "Stake of each entry, in lamports: `count` entries, descending."
               ],
               "type": {
-                "kind": "bytesTypeNode"
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u64",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "prefixedCountNode",
+                  "prefix": {
+                    "kind": "postOffsetTypeNode",
+                    "offset": 0,
+                    "strategy": "preOffset",
+                    "type": {
+                      "kind": "preOffsetTypeNode",
+                      "offset": 16,
+                      "strategy": "absolute",
+                      "type": {
+                        "kind": "numberTypeNode",
+                        "format": "u16",
+                        "endian": "le"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "addresses",
+              "docs": [
+                "Vote account of each entry, in the same order as `stakes`.",
+                "Zero padding follows to the end of the account."
+              ],
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "publicKeyTypeNode"
+                },
+                "count": {
+                  "kind": "prefixedCountNode",
+                  "prefix": {
+                    "kind": "postOffsetTypeNode",
+                    "offset": 0,
+                    "strategy": "preOffset",
+                    "type": {
+                      "kind": "preOffsetTypeNode",
+                      "offset": 16,
+                      "strategy": "absolute",
+                      "type": {
+                        "kind": "numberTypeNode",
+                        "format": "u16",
+                        "endian": "le"
+                      }
+                    }
+                  }
+                }
               }
             }
           ]

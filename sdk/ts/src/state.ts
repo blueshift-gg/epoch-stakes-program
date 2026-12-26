@@ -40,11 +40,11 @@ export type StakeSet = {
 const addressDecoder = getAddressDecoder();
 
 /**
- * Decode account data, including the variable-length stakes and addresses
- * (which the generated `decodeEpochStakes` exposes only as raw `entries`
- * bytes). The accounts have no discriminator; decode them as fetched from
- * their known addresses. Returns `null` for an empty / invalidated set
- * (`count == 0`) or malformed data.
+ * Decode account data, including the variable-length stakes and addresses.
+ * Unlike the generated `getEpochStakesDecoder`, this returns `null` rather
+ * than throwing on short data. The accounts have no discriminator; decode them
+ * as fetched from their known addresses. Returns `null` for an empty /
+ * invalidated set (`count == 0`) or malformed data.
  */
 export function decodeStakeSet(data: Uint8Array): StakeSet | null {
   if (data.length < HEADER_LEN) return null;

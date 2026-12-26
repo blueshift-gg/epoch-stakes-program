@@ -13,14 +13,18 @@ import {
   decodeAccount,
   fetchEncodedAccount,
   fetchEncodedAccounts,
-  getBytesDecoder,
-  getBytesEncoder,
+  getAddressDecoder,
+  getAddressEncoder,
+  getArrayDecoder,
+  getArrayEncoder,
   getStructDecoder,
   getStructEncoder,
   getU16Decoder,
   getU16Encoder,
   getU64Decoder,
   getU64Encoder,
+  offsetDecoder,
+  offsetEncoder,
   type Account,
   type Address,
   type ClientWithRpc,
@@ -35,7 +39,6 @@ import {
   type HasAddress,
   type MaybeAccount,
   type MaybeEncodedAccount,
-  type ReadonlyUint8Array,
 } from "@solana/kit";
 
 export type EpochStakes = {
@@ -45,11 +48,13 @@ export type EpochStakes = {
   supermajorityIndex: number;
   agSlowIndex: number;
   agFastIndex: number;
+  /** Stake of each entry, in lamports: `count` entries, descending. */
+  stakes: Array<bigint>;
   /**
-   * `stakes: [u64 LE; count]` (descending), then `addresses: [Address; count]`
-   * in the same order, then zero padding to the end of the account.
+   * Vote account of each entry, in the same order as `stakes`.
+   * Zero padding follows to the end of the account.
    */
-  entries: ReadonlyUint8Array;
+  addresses: Array<Address>;
 };
 
 export type EpochStakesArgs = {
@@ -59,11 +64,13 @@ export type EpochStakesArgs = {
   supermajorityIndex: number;
   agSlowIndex: number;
   agFastIndex: number;
+  /** Stake of each entry, in lamports: `count` entries, descending. */
+  stakes: Array<number | bigint>;
   /**
-   * `stakes: [u64 LE; count]` (descending), then `addresses: [Address; count]`
-   * in the same order, then zero padding to the end of the account.
+   * Vote account of each entry, in the same order as `stakes`.
+   * Zero padding follows to the end of the account.
    */
-  entries: ReadonlyUint8Array;
+  addresses: Array<Address | HasAddress>;
 };
 
 /** Gets the encoder for {@link EpochStakesArgs} account data. */
@@ -75,7 +82,24 @@ export function getEpochStakesEncoder(): Encoder<EpochStakesArgs> {
     ["supermajorityIndex", getU16Encoder()],
     ["agSlowIndex", getU16Encoder()],
     ["agFastIndex", getU16Encoder()],
-    ["entries", getBytesEncoder()],
+    [
+      "stakes",
+      getArrayEncoder(getU64Encoder(), {
+        size: offsetEncoder(
+          offsetEncoder(getU16Encoder(), { preOffset: () => 16 }),
+          { postOffset: ({ preOffset }) => preOffset + 0 },
+        ),
+      }),
+    ],
+    [
+      "addresses",
+      getArrayEncoder(getAddressEncoder(), {
+        size: offsetEncoder(
+          offsetEncoder(getU16Encoder(), { preOffset: () => 16 }),
+          { postOffset: ({ preOffset }) => preOffset + 0 },
+        ),
+      }),
+    ],
   ]);
 }
 
@@ -88,7 +112,24 @@ export function getEpochStakesDecoder(): Decoder<EpochStakes> {
     ["supermajorityIndex", getU16Decoder()],
     ["agSlowIndex", getU16Decoder()],
     ["agFastIndex", getU16Decoder()],
-    ["entries", getBytesDecoder()],
+    [
+      "stakes",
+      getArrayDecoder(getU64Decoder(), {
+        size: offsetDecoder(
+          offsetDecoder(getU16Decoder(), { preOffset: () => 16 }),
+          { postOffset: ({ preOffset }) => preOffset + 0 },
+        ),
+      }),
+    ],
+    [
+      "addresses",
+      getArrayDecoder(getAddressDecoder(), {
+        size: offsetDecoder(
+          offsetDecoder(getU16Decoder(), { preOffset: () => 16 }),
+          { postOffset: ({ preOffset }) => preOffset + 0 },
+        ),
+      }),
+    ],
   ]);
 }
 

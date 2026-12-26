@@ -45,13 +45,22 @@ use {
 /// program's offsets are derived from it, and the Codama IDL is generated
 /// from it.
 #[derive(CodamaAccount)]
+// `stakes` and `addresses` both take their length from `count`: the prefix
+// jumps back to `count` (offset 16), reads it, then returns the cursor to
+// where the array starts. `tests/idl.rs` checks the 16 against `OFFSET_COUNT`.
 #[codama(field(
     after,
-    "entries",
-    bytes,
+    "stakes",
+    array(number(u64), prefixed_count(post_offset(pre_offset(number(u16), 16, absolute), 0, pre_offset))),
+    docs = ["Stake of each entry, in lamports: `count` entries, descending."]
+))]
+#[codama(field(
+    after,
+    "addresses",
+    array(public_key, prefixed_count(post_offset(pre_offset(number(u16), 16, absolute), 0, pre_offset))),
     docs = [
-        "`stakes: [u64 LE; count]` (descending), then `addresses: [Address; count]`",
-        "in the same order, then zero padding to the end of the account."
+        "Vote account of each entry, in the same order as `stakes`.",
+        "Zero padding follows to the end of the account."
     ]
 ))]
 #[repr(C)]

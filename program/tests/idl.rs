@@ -53,8 +53,28 @@ fn account_header_layout() {
         offset += if format == "u64" { 8 } else { 2 };
     }
     assert_eq!(offset, program::HEADER_LEN);
-    assert_eq!(fields.len(), expected.len() + 1);
-    assert_eq!(fields.last().unwrap()["name"], "entries");
+    assert_eq!(fields.len(), expected.len() + 2);
+
+    // `stakes: [u64; count]`, then `addresses: [Address; count]`. Each count
+    // is a u16 read at `count`'s offset, after which the cursor returns to
+    // where the array starts.
+    for (field, (name, item)) in fields[expected.len()..].iter().zip([("stakes", "numberTypeNode"), ("addresses", "publicKeyTypeNode")]) {
+        assert_eq!(field["name"], name);
+        let array = &field["type"];
+        assert_eq!(array["kind"], "arrayTypeNode", "{name}");
+        assert_eq!(array["item"]["kind"], item, "{name}");
+        let prefix = &array["count"]["prefix"];
+        assert_eq!(array["count"]["kind"], "prefixedCountNode", "{name}");
+        assert_eq!(prefix["kind"], "postOffsetTypeNode", "{name}");
+        assert_eq!(prefix["strategy"], "preOffset", "{name}");
+        assert_eq!(prefix["offset"], 0, "{name}");
+        let read = &prefix["type"];
+        assert_eq!(read["kind"], "preOffsetTypeNode", "{name}");
+        assert_eq!(read["strategy"], "absolute", "{name}");
+        assert_eq!(read["offset"], program::OFFSET_COUNT, "{name}");
+        assert_eq!(read["type"]["format"], "u16", "{name}");
+    }
+    assert_eq!(fields[expected.len()]["type"]["item"]["format"], "u64");
 }
 
 #[test]

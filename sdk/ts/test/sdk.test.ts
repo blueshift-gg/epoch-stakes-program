@@ -76,8 +76,9 @@ describe('state', () => {
     expect(generated.totalStake).toBe(100n);
     expect(generated.count).toBe(3);
     expect([generated.supermajorityIndex, generated.agSlowIndex, generated.agFastIndex]).toEqual([1, 0, 2]);
-    // The trailing `entries` bytes are the stakes, then the addresses.
-    expect([...generated.entries]).toEqual([...data.subarray(HEADER_LEN)]);
+    // Both arrays take their length from `count`; the zero padding is ignored.
+    expect(generated.stakes).toEqual([50n, 30n, 20n]);
+    expect(generated.addresses).toEqual(entries.map((e) => e.address));
     expect(typeof decodeEpochStakes).toBe('function');
   });
 });
