@@ -11,7 +11,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { parseArgs } from 'node:util';
-import { createSolanaRpc, createSolanaRpcSubscriptions } from '@solana/kit';
+import { address, createSolanaRpc, createSolanaRpcSubscriptions } from '@solana/kit';
 import { EpochStakesClient, keypairFromJson } from '../client.js';
 import { encodeAddresses } from '../list.js';
 
@@ -22,6 +22,8 @@ const { values } = parseArgs({
     keypair: { type: 'string', default: process.env.CRANK_KEYPAIR },
     'priority-fee': { type: 'string', default: process.env.PRIORITY_FEE },
     'quote-batch': { type: 'string', default: process.env.QUOTE_BATCH },
+    // Your sigmabuffer deployment, with this keypair as its authority.
+    sigmabuffer: { type: 'string', default: process.env.SIGMABUFFER },
     watch: { type: 'string' },
     'dump-list': { type: 'string' },
   },
@@ -62,6 +64,8 @@ const client = new EpochStakesClient({
   priorityFee: values['priority-fee'] ? BigInt(values['priority-fee']) : undefined,
   // Above 32, quotes go in 4 KiB v1 transactions (120 fits, the default), with a v0 fallback.
   quoteBatch: values['quote-batch'] ? Number(values['quote-batch']) : undefined,
+  // An unset CI variable arrives as an empty string.
+  sigmabuffer: values.sigmabuffer?.trim() ? address(values.sigmabuffer.trim()) : undefined,
 });
 
 const dumpPath = values['dump-list'];
@@ -81,7 +85,7 @@ if (dumpPath) {
   }
 }
 
-console.log(`cranking ${url} as ${payer.address}`);
+console.log(`cranking ${url} as ${payer.address} via ${client.sigmabuffer ? `sigmabuffer ${client.sigmabuffer}` : 'a loader-v3 buffer'}`);
 if (values.watch) {
   const seconds = Number(values.watch);
   for (;;) {

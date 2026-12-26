@@ -1,6 +1,10 @@
 /**
  * RPC client: quote exact epoch stakes, build the canonical list, publish it
- * through a loader-v3 buffer, and crank once per epoch.
+ * through a buffer, and crank once per epoch.
+ *
+ * The list goes into your own sigmabuffer deployment if `sigmabuffer` is set
+ * (no buffer keypair, no header, cheapest writes), or else into a loader-v3
+ * buffer, which works for anyone with nothing to deploy.
  *
  * Quotes go in 4 KiB v1 transactions by default (`QUOTE_BATCH` addresses
  * each), falling back to 1232-byte v0 transactions on clusters without v1.
@@ -11,6 +15,7 @@
  * from simulating the program's `quote` instruction.
  */
 import {
+  AccountRole,
   type Address,
   type Instruction,
   type KeyPairSigner,
@@ -22,6 +27,7 @@ import {
   type TransactionSigner,
   appendTransactionMessageInstructions,
   compileTransaction,
+  createAddressWithSeed,
   createKeyPairSignerFromBytes,
   createTransactionMessage,
   generateKeyPairSigner,
@@ -46,7 +52,7 @@ import {
   getInitializeBufferInstruction,
   getWriteInstruction,
 } from '@solana-program/loader-v3';
-import { getCreateAccountInstruction } from '@solana-program/system';
+import { getCreateAccountInstruction, getCreateAccountWithSeedInstruction } from '@solana-program/system';
 import {
   BUFFER_METADATA_LEN,
   CAPACITY_SLACK,
@@ -108,6 +114,11 @@ export type EpochStakesClientConfig = {
    * transactions, `QUOTE_BATCH_LEGACY` (32) for 1232-byte ones.
    */
   quoteBatch?: number;
+  /**
+   * Your sigmabuffer deployment, with `payer` as its compiled-in authority.
+   * If set, `publish` uses it instead of a loader-v3 buffer.
+   */
+  sigmabuffer?: Address;
 };
 
 export class EpochStakesClient {
@@ -117,6 +128,7 @@ export class EpochStakesClient {
   priorityFee?: bigint;
   concurrency: number;
   quoteBatch: number;
+  sigmabuffer?: Address;
   private readonly sendAndConfirm: ReturnType<typeof sendAndConfirmTransactionFactory>;
 
   constructor(config: EpochStakesClientConfig) {
@@ -126,6 +138,7 @@ export class EpochStakesClient {
     this.priorityFee = config.priorityFee;
     this.concurrency = config.concurrency ?? 16;
     this.quoteBatch = config.quoteBatch ?? QUOTE_BATCH;
+    this.sigmabuffer = config.sigmabuffer;
     this.sendAndConfirm = sendAndConfirmTransactionFactory({ rpc: this.rpc, rpcSubscriptions: this.rpcSubscriptions });
   }
 
@@ -271,8 +284,60 @@ export class EpochStakesClient {
     }
   }
 
-  /** Publish `list` via a fresh loader-v3 buffer, closed afterwards (also on failure) to reclaim rent. */
+  /** Publish `list`: write it to a buffer, `update` from it, then close the buffer (also on failure) to reclaim rent. */
   async publish(list: StakeList): Promise<Signature> {
+    return this.sigmabuffer ? this.publishViaSigmabuffer(list, this.sigmabuffer) : this.publishViaLoaderBuffer(list);
+  }
+
+  /** The sigmabuffer buffer's seed for `epoch`: a run that died midway leaves it where the next run finds it. */
+  static sigmabufferSeed(epoch: bigint): string {
+    return `epoch-stakes-${epoch}`;
+  }
+
+  private async publishViaSigmabuffer(list: StakeList, program: Address): Promise<Signature> {
+    const bytes = encodeAddresses(list.entries);
+    const seed = EpochStakesClient.sigmabufferSeed(list.epoch);
+    const buffer = await createAddressWithSeed({ baseAddress: this.payer.address, programAddress: program, seed });
+    const accounts = [
+      { address: buffer, role: AccountRole.WRITABLE },
+      { address: this.payer.address, role: AccountRole.WRITABLE_SIGNER, signer: this.payer },
+    ];
+    // Close is empty data; every lamport goes to the authority.
+    const close = () => this.send([{ programAddress: program, accounts, data: new Uint8Array() }]);
+
+    // Left over from an earlier run that died midway: start over.
+    const [existing] = await this.fetchRaw([buffer]);
+    if (existing) await close();
+    const lamports = await this.rpc.getMinimumBalanceForRentExemption(BigInt(bytes.length)).send();
+    await this.send([
+      getCreateAccountWithSeedInstruction({
+        payer: this.payer,
+        newAccount: buffer,
+        base: this.payer.address,
+        seed,
+        amount: lamports,
+        space: BigInt(bytes.length),
+        programAddress: program,
+      }),
+    ]);
+
+    // Write is `[bytes][offset: u32 LE]`; the list starts at byte 0.
+    const write = (offset: number, chunk: Uint8Array): Instruction => {
+      const data = new Uint8Array(chunk.length + 4);
+      data.set(chunk);
+      new DataView(data.buffer).setUint32(chunk.length, offset, true);
+      return { programAddress: program, accounts, data };
+    };
+    return this.withBuffer(
+      async () => {
+        await this.writeChunks(bytes, write);
+        return this.sendUpdate(list, buffer, 0);
+      },
+      close,
+    );
+  }
+
+  private async publishViaLoaderBuffer(list: StakeList): Promise<Signature> {
     const bytes = encodeAddresses(list.entries);
     const buffer = await generateKeyPairSigner();
     const lamports = await this.rpc.getMinimumBalanceForRentExemption(BigInt(BUFFER_METADATA_LEN + bytes.length)).send();
@@ -286,27 +351,46 @@ export class EpochStakesClient {
       }),
       getInitializeBufferInstruction({ sourceAccount: buffer.address, bufferAuthority: this.payer.address }),
     ]);
+    const write = (offset: number, chunk: Uint8Array) =>
+      getWriteInstruction({ bufferAccount: buffer.address, bufferAuthority: this.payer, offset, bytes: chunk });
+    return this.withBuffer(
+      async () => {
+        await this.writeChunks(bytes, write);
+        return this.sendUpdate(list, buffer.address, BUFFER_METADATA_LEN);
+      },
+      () =>
+        this.send([
+          getCloseInstruction({ bufferOrProgramDataAccount: buffer.address, destinationAccount: this.payer.address, authority: this.payer }),
+        ]),
+    );
+  }
 
+  /** Run `use`, then `close` whether or not it succeeded; `use`'s error wins. */
+  private async withBuffer(use: () => Promise<Signature>, close: () => Promise<Signature>): Promise<Signature> {
     let result: Signature | undefined;
     let failure: unknown;
     try {
-      const chunks: { offset: number; bytes: Uint8Array }[] = [];
-      for (let o = 0; o < bytes.length; o += 32 * WRITE_BATCH) chunks.push({ offset: o, bytes: bytes.subarray(o, o + 32 * WRITE_BATCH) });
-      await mapPool(chunks, this.concurrency, (c) =>
-        this.send([getWriteInstruction({ bufferAccount: buffer.address, bufferAuthority: this.payer, offset: c.offset, bytes: c.bytes })]),
-      );
-      result = await this.send([
-        getSetComputeUnitLimitInstruction({ units: updateComputeUnits(list.entries.length) }),
-        getUpdateInstruction({ addressList: buffer.address, offset: BUFFER_METADATA_LEN }),
-      ]);
+      result = await use();
     } catch (e) {
       failure = e;
     }
-    await this.send([
-      getCloseInstruction({ bufferOrProgramDataAccount: buffer.address, destinationAccount: this.payer.address, authority: this.payer }),
-    ]);
+    await close();
     if (failure !== undefined) throw failure;
     return result!;
+  }
+
+  /** One write per `WRITE_BATCH` addresses, in parallel. */
+  private async writeChunks(bytes: Uint8Array, write: (offset: number, chunk: Uint8Array) => Instruction): Promise<void> {
+    const offsets: number[] = [];
+    for (let o = 0; o < bytes.length; o += 32 * WRITE_BATCH) offsets.push(o);
+    await mapPool(offsets, this.concurrency, (o) => this.send([write(o, bytes.subarray(o, o + 32 * WRITE_BATCH))]));
+  }
+
+  private sendUpdate(list: StakeList, buffer: Address, offset: number): Promise<Signature> {
+    return this.send([
+      getSetComputeUnitLimitInstruction({ units: updateComputeUnits(list.entries.length) }),
+      getUpdateInstruction({ addressList: buffer, offset }),
+    ]);
   }
 
   /**

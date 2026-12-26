@@ -1,5 +1,10 @@
 //! Async RPC client: quote exact epoch stakes, build the canonical list,
-//! publish it through a loader-v3 buffer, and crank once per epoch.
+//! publish it through a buffer, and crank once per epoch.
+//!
+//! The list goes into your own sigmabuffer deployment if
+//! [`EpochStakesClient::sigmabuffer`] is set (no buffer keypair, no header,
+//! cheapest writes), or else into a loader-v3 buffer, which works for anyone
+//! with nothing to deploy.
 //!
 //! Quotes go in 4 KiB v1 transactions by default ([`QUOTE_BATCH`] addresses
 //! each), falling back to 1232-byte v0 transactions ([`QUOTE_BATCH_LEGACY`])
@@ -16,7 +21,7 @@
 use {
     crate::{
         CURRENT, ENTRY_LEN, HEADER_LEN, MAX_GROWTH, PREVIOUS,
-        instructions::{self, compute_budget, loader_v3},
+        instructions::{self, compute_budget, loader_v3, sigmabuffer},
         list::{self, Entry},
         state::EpochStakes,
     },
@@ -110,6 +115,9 @@ pub struct EpochStakesClient {
     /// transactions, [`QUOTE_BATCH_LEGACY`] for 1232-byte ones. At most
     /// [`crate::MAX_QUOTE_ADDRESSES`].
     pub quote_batch: usize,
+    /// Your sigmabuffer deployment, with the payer as its compiled-in
+    /// authority. If set, `publish` uses it instead of a loader-v3 buffer.
+    pub sigmabuffer: Option<Pubkey>,
 }
 
 impl EpochStakesClient {
@@ -118,7 +126,7 @@ impl EpochStakesClient {
     }
 
     pub fn with_rpc(rpc: RpcClient, payer: Arc<Keypair>) -> Self {
-        Self { rpc, payer, priority_fee: None, concurrency: 16, quote_batch: QUOTE_BATCH }
+        Self { rpc, payer, priority_fee: None, concurrency: 16, quote_batch: QUOTE_BATCH, sigmabuffer: None }
     }
 
     pub fn rpc(&self) -> &RpcClient {
@@ -292,9 +300,49 @@ impl EpochStakesClient {
         }
     }
 
-    /// Publish `list` via a fresh loader-v3 buffer, which is closed afterwards
-    /// (also on failure) to reclaim its rent.
+    /// Publish `list`: write it to a buffer, `update` from it, then close the
+    /// buffer (also on failure) to reclaim its rent.
     pub async fn publish(&self, list: &StakeList) -> Result<Signature> {
+        match self.sigmabuffer {
+            Some(program) => self.publish_via_sigmabuffer(list, program).await,
+            None => self.publish_via_loader_buffer(list).await,
+        }
+    }
+
+    /// The sigmabuffer buffer for `epoch`: derived from the payer and the
+    /// epoch, so a run that died midway leaves it where the next run finds it.
+    pub fn sigmabuffer_seed(epoch: u64) -> String {
+        format!("epoch-stakes-{epoch}")
+    }
+
+    async fn publish_via_sigmabuffer(&self, list: &StakeList, program: Pubkey) -> Result<Signature> {
+        let bytes = list::encode_addresses(&list.entries);
+        let seed = Self::sigmabuffer_seed(list.epoch);
+        let buffer = sigmabuffer::buffer_address(&self.payer(), &seed, &program);
+        let close = || self.send(vec![sigmabuffer::close(program, buffer, self.payer())], &[]);
+
+        // Left over from an earlier run that died midway: start over.
+        if self.rpc.get_account_with_commitment(&buffer, self.rpc.commitment()).await?.value.is_some() {
+            close().await?;
+        }
+        let lamports = self.rpc.get_minimum_balance_for_rent_exemption(bytes.len()).await?;
+        self.send(vec![sigmabuffer::create(self.payer(), &seed, lamports, bytes.len() as u64, program)], &[])
+            .await?;
+
+        let result = async {
+            self.write_chunks(&bytes, |offset, chunk| sigmabuffer::write(program, buffer, self.payer(), offset, chunk))
+                .await?;
+            self.send_update(list, buffer, 0).await
+        }
+        .await;
+
+        let closed = close().await;
+        let signature = result?;
+        closed?;
+        Ok(signature)
+    }
+
+    async fn publish_via_loader_buffer(&self, list: &StakeList) -> Result<Signature> {
         let bytes = list::encode_addresses(&list.entries);
         let buffer = Keypair::new();
         let lamports = self
@@ -311,31 +359,39 @@ impl EpochStakesClient {
         .await?;
 
         let result = async {
-            stream::iter(bytes.chunks(32 * WRITE_BATCH).enumerate())
-                .map(|(i, chunk)| {
-                    let offset = (i * 32 * WRITE_BATCH) as u32;
-                    self.send(vec![loader_v3::write(buffer.pubkey(), self.payer(), offset, chunk)], &[])
-                })
-                .buffer_unordered(self.concurrency)
-                .try_collect::<Vec<_>>()
+            self.write_chunks(&bytes, |offset, chunk| loader_v3::write(buffer.pubkey(), self.payer(), offset, chunk))
                 .await?;
-            self.send(
-                vec![
-                    compute_budget::set_compute_unit_limit(compute_budget::update_compute_units(list.entries.len())),
-                    instructions::update(buffer.pubkey(), loader_v3::BUFFER_METADATA_LEN as u32),
-                ],
-                &[],
-            )
-            .await
+            self.send_update(list, buffer.pubkey(), loader_v3::BUFFER_METADATA_LEN as u32).await
         }
         .await;
 
-        let close = self
+        let closed = self
             .send(vec![loader_v3::close(buffer.pubkey(), self.payer(), self.payer())], &[])
             .await;
         let signature = result?;
-        close?;
+        closed?;
         Ok(signature)
+    }
+
+    /// Send one write per [`WRITE_BATCH`] addresses, in parallel.
+    async fn write_chunks(&self, bytes: &[u8], write: impl Fn(u32, &[u8]) -> Instruction) -> Result<()> {
+        stream::iter(bytes.chunks(32 * WRITE_BATCH).enumerate())
+            .map(|(i, chunk)| self.send(vec![write((i * 32 * WRITE_BATCH) as u32, chunk)], &[]))
+            .buffer_unordered(self.concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
+    }
+
+    async fn send_update(&self, list: &StakeList, buffer: Pubkey, offset: u32) -> Result<Signature> {
+        self.send(
+            vec![
+                compute_budget::set_compute_unit_limit(compute_budget::update_compute_units(list.entries.len())),
+                instructions::update(buffer, offset),
+            ],
+            &[],
+        )
+        .await
     }
 
     /// Bring `current` up to date with the clock epoch, if it isn't already.

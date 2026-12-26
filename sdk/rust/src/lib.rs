@@ -5,11 +5,12 @@
 //! - [`state`]: decode the `current` / `previous` stake sets and check
 //!   signer bitmaps against stake thresholds.
 //! - [`instructions`]: instruction builders for the program, plus the
-//!   loader-v3 buffer, system and compute-budget instructions an update needs.
+//!   sigmabuffer, loader-v3 buffer, system and compute-budget instructions an
+//!   update needs.
 //! - [`list`]: canonical ordering of a stake list.
 //! - [`client`] (feature `client`, on by default): an async RPC client that
 //!   quotes exact epoch stakes, builds the canonical list, publishes it via a
-//!   loader-v3 buffer, and cranks once per epoch.
+//!   sigmabuffer (or a loader-v3 buffer), and cranks once per epoch.
 
 pub mod instructions;
 pub mod list;

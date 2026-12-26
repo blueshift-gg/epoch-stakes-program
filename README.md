@@ -114,8 +114,19 @@ const ok = current && bitmapMeets(current, signerBitmap, Threshold.AlpenglowFast
 ```
 
 Both clients have the same publishing methods: `totalStake`, `quote`, `candidates`, `buildList`,
-`ensureCapacity`, `publish` and `crank`. `publish` writes the list into a fresh loader-v3 buffer,
+`ensureCapacity`, `publish` and `crank`. `publish` writes the list into a temporary buffer,
 calls `update`, and closes the buffer to reclaim its rent.
+
+The buffer is one of two kinds:
+
+- **Your own [sigmabuffer](https://github.com/blueshift-gg/nanobuffer)**, if you pass its
+  program address (`--sigmabuffer` / `SIGMABUFFER`, or the `sigmabuffer` client option). It must
+  be built with the crank's keypair as its authority. The buffer sits at a `createWithSeed`
+  address derived from that keypair and the epoch (seed `epoch-stakes-<epoch>`), so there is no
+  buffer keypair. It holds only the addresses, so `update` reads it from offset 0. If a run dies
+  midway, the next run finds that epoch's buffer, closes it and starts over.
+- **A loader-v3 buffer** otherwise, at a fresh keypair's address. This works for anyone with
+  nothing to deploy. The list starts after the buffer's 37-byte header.
 
 ## Maintenance
 
@@ -123,10 +134,12 @@ calls `update`, and closes the buffer to reclaim its rent.
 grows the accounts if needed, and publishes. Safe to run on any schedule, from any number of
 machines.
 
-- **GitHub Actions:** `.github/workflows/crank.yml` runs every 30 minutes for devnet and mainnet.
-  Configure the `{DEVNET,MAINNET}_RPC_URL` and `{DEVNET,MAINNET}_CRANK_KEYPAIR` secrets.
-- **Self-hosted:** `epoch-stakes-crank --url <rpc> --keypair <file> --watch 600` (Rust), or
-  `node sdk/ts/dist/bin/crank.js --watch 600`.
+- **Production:** [blueshift-gg/epoch-stakes-crank](https://github.com/blueshift-gg/epoch-stakes-crank)
+  keeps mainnet, devnet and testnet current from a GitHub Actions cron job, with Telegram alerts.
+  It needs a single keypair, and deploys and uses its own
+  [sigmabuffer](https://github.com/blueshift-gg/nanobuffer).
+- **Self-hosted:** `epoch-stakes-crank --url <rpc> --keypair <file> [--sigmabuffer <program>]
+  --watch 600` (Rust), or `node sdk/ts/dist/bin/crank.js --watch 600` with the same flags.
 - **Your own list account:** `--dump-list <file>` (or `-` for stdout) writes this epoch's
   canonical list as raw 32-byte addresses and exits without sending anything. Write those bytes
   to any account, and anyone can call `update` with it and the offset of the list.
@@ -141,9 +154,14 @@ machines.
 
 ## Deploying
 
+The program lives at `Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH` on devnet and mainnet. Upgrade
+it in place with the upgrade authority:
+
 ```sh
+cargo build-sbf --manifest-path program/Cargo.toml
 solana program deploy target/deploy/epoch_stakes_program.so \
-  --program-id <Stakes3...-keypair.json> -u <cluster>
+  --program-id Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH \
+  --upgrade-authority <authority.json> -u <cluster>
 
 # Optional: publish the IDL so tools such as Explorer can decode instructions
 # (needs the upgrade authority):

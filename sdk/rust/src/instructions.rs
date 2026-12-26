@@ -124,6 +124,64 @@ pub mod loader_v3 {
     }
 }
 
+/// Instructions for your own [sigmabuffer] deployment: a minimal buffer
+/// program with one authority compiled in, whose accounts hold nothing but
+/// your bytes. The address list goes in at offset 0, so `update` reads it
+/// with `offset = 0`.
+///
+/// [sigmabuffer]: https://github.com/blueshift-gg/nanobuffer
+pub mod sigmabuffer {
+    use super::*;
+
+    /// Longest `createWithSeed` seed the System Program accepts.
+    pub const MAX_SEED_LEN: usize = 32;
+
+    /// The buffer address for `seed`, derived from `base` (the payer and
+    /// authority) and owned by the sigmabuffer `program`.
+    pub fn buffer_address(base: &Pubkey, seed: &str, program: &Pubkey) -> Pubkey {
+        Pubkey::create_with_seed(base, seed, program).expect("seed of at most 32 bytes")
+    }
+
+    /// System `CreateAccountWithSeed`: a buffer of `space` bytes owned by
+    /// `program`, at [`buffer_address`]. `payer` funds it and is the base, so
+    /// it is the only signer.
+    pub fn create(payer: Pubkey, seed: &str, lamports: u64, space: u64, program: Pubkey) -> Instruction {
+        let mut data = Vec::with_capacity(4 + 32 + 8 + seed.len() + 8 + 8 + 32);
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(payer.as_ref());
+        data.extend_from_slice(&(seed.len() as u64).to_le_bytes());
+        data.extend_from_slice(seed.as_bytes());
+        data.extend_from_slice(&lamports.to_le_bytes());
+        data.extend_from_slice(&space.to_le_bytes());
+        data.extend_from_slice(program.as_ref());
+        Instruction {
+            program_id: SYSTEM_PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(buffer_address(&payer, seed, &program), false),
+            ],
+            data,
+        }
+    }
+
+    /// Write `[bytes][offset: u32 LE]`: `bytes` go to `data[offset..]`.
+    pub fn write(program: Pubkey, buffer: Pubkey, authority: Pubkey, offset: u32, bytes: &[u8]) -> Instruction {
+        let mut data = Vec::with_capacity(bytes.len() + 4);
+        data.extend_from_slice(bytes);
+        data.extend_from_slice(&offset.to_le_bytes());
+        Instruction { program_id: program, accounts: accounts(buffer, authority), data }
+    }
+
+    /// Close (empty data): every lamport goes to the authority.
+    pub fn close(program: Pubkey, buffer: Pubkey, authority: Pubkey) -> Instruction {
+        Instruction { program_id: program, accounts: accounts(buffer, authority), data: vec![] }
+    }
+
+    fn accounts(buffer: Pubkey, authority: Pubkey) -> Vec<AccountMeta> {
+        vec![AccountMeta::new(buffer, false), AccountMeta::new(authority, true)]
+    }
+}
+
 /// Compute-budget instructions.
 pub mod compute_budget {
     use super::*;

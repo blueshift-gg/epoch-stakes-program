@@ -33,6 +33,10 @@ struct Args {
     /// cluster rejects v1.
     #[arg(long, env = "QUOTE_BATCH", default_value_t = epoch_stakes_sdk::client::QUOTE_BATCH)]
     quote_batch: usize,
+    /// Your sigmabuffer deployment, with this keypair as its authority. The
+    /// list is uploaded there instead of to a loader-v3 buffer.
+    #[arg(long, env = "SIGMABUFFER", value_name = "PROGRAM")]
+    sigmabuffer: Option<String>,
     /// Keep running, checking every N seconds.
     #[arg(long, value_name = "SECONDS")]
     watch: Option<u64>,
@@ -110,6 +114,15 @@ async fn main() -> ExitCode {
     let mut client = EpochStakesClient::new(args.url.clone(), payer.clone());
     client.priority_fee = args.priority_fee;
     client.quote_batch = args.quote_batch;
+    // An unset CI variable arrives as an empty string.
+    match args.sigmabuffer.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::parse) {
+        None => {}
+        Some(Ok(program)) => client.sigmabuffer = Some(program),
+        Some(Err(e)) => {
+            eprintln!("invalid --sigmabuffer: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     if let Some(path) = &args.dump_list {
         return match dump_list(&client, path).await {
@@ -120,7 +133,10 @@ async fn main() -> ExitCode {
             }
         };
     }
-    println!("cranking {} as {}", args.url, payer.pubkey());
+    match client.sigmabuffer {
+        Some(program) => println!("cranking {} as {} via sigmabuffer {program}", args.url, payer.pubkey()),
+        None => println!("cranking {} as {} via a loader-v3 buffer", args.url, payer.pubkey()),
+    }
 
     match args.watch {
         None => {
