@@ -74,20 +74,6 @@ pub mod loader_v3 {
     /// Bytes before the writable region of a buffer account.
     pub const BUFFER_METADATA_LEN: usize = 37;
 
-    /// System `CreateAccount` of a buffer owned by the loader.
-    pub fn create_buffer_account(payer: Pubkey, buffer: Pubkey, lamports: u64, data_len: usize) -> Instruction {
-        let mut data = Vec::with_capacity(52);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&lamports.to_le_bytes());
-        data.extend_from_slice(&((BUFFER_METADATA_LEN + data_len) as u64).to_le_bytes());
-        data.extend_from_slice(LOADER_V3_ID.as_ref());
-        Instruction {
-            program_id: SYSTEM_PROGRAM_ID,
-            accounts: vec![AccountMeta::new(payer, true), AccountMeta::new(buffer, true)],
-            data,
-        }
-    }
-
     pub fn initialize_buffer(buffer: Pubkey, authority: Pubkey) -> Instruction {
         Instruction {
             program_id: LOADER_V3_ID,
@@ -133,37 +119,6 @@ pub mod loader_v3 {
 pub mod sigmabuffer {
     use super::*;
 
-    /// Longest `createWithSeed` seed the System Program accepts.
-    pub const MAX_SEED_LEN: usize = 32;
-
-    /// The buffer address for `seed`, derived from `base` (the payer and
-    /// authority) and owned by the sigmabuffer `program`.
-    pub fn buffer_address(base: &Pubkey, seed: &str, program: &Pubkey) -> Pubkey {
-        Pubkey::create_with_seed(base, seed, program).expect("seed of at most 32 bytes")
-    }
-
-    /// System `CreateAccountWithSeed`: a buffer of `space` bytes owned by
-    /// `program`, at [`buffer_address`]. `payer` funds it and is the base, so
-    /// it is the only signer.
-    pub fn create(payer: Pubkey, seed: &str, lamports: u64, space: u64, program: Pubkey) -> Instruction {
-        let mut data = Vec::with_capacity(4 + 32 + 8 + seed.len() + 8 + 8 + 32);
-        data.extend_from_slice(&3u32.to_le_bytes());
-        data.extend_from_slice(payer.as_ref());
-        data.extend_from_slice(&(seed.len() as u64).to_le_bytes());
-        data.extend_from_slice(seed.as_bytes());
-        data.extend_from_slice(&lamports.to_le_bytes());
-        data.extend_from_slice(&space.to_le_bytes());
-        data.extend_from_slice(program.as_ref());
-        Instruction {
-            program_id: SYSTEM_PROGRAM_ID,
-            accounts: vec![
-                AccountMeta::new(payer, true),
-                AccountMeta::new(buffer_address(&payer, seed, &program), false),
-            ],
-            data,
-        }
-    }
-
     /// Write `[bytes][offset: u32 LE]`: `bytes` go to `data[offset..]`.
     pub fn write(program: Pubkey, buffer: Pubkey, authority: Pubkey, offset: u32, bytes: &[u8]) -> Instruction {
         let mut data = Vec::with_capacity(bytes.len() + 4);
@@ -199,7 +154,9 @@ pub mod compute_budget {
     }
 
     /// A safe compute limit for `update` with `n` entries (measured at
-    /// ~160 CU per entry; this leaves headroom).
+    /// ~160 CU per entry; this leaves headroom, including for closing the
+    /// buffer in the same transaction: loader-v3 charges a flat 2,370 CU,
+    /// `UPGRADEABLE_LOADER_COMPUTE_UNITS` in Agave's `solana-bpf-loader-program`).
     pub fn update_compute_units(n: usize) -> u32 {
         (40_000 + 250 * n as u64).min(1_400_000) as u32
     }

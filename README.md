@@ -115,24 +115,24 @@ const ok = current && bitmapMeets(current, signerBitmap, Threshold.AlpenglowFast
 
 Both clients have the same publishing methods: `totalStake`, `quote`, `candidates`, `buildList`,
 `ensureCapacity`, `publish` and `crank`. `publish` writes the list into a temporary buffer,
-calls `update`, and closes the buffer to reclaim its rent.
+then calls `update` and closes the buffer in one transaction, reclaiming its rent.
 
-The buffer is one of two kinds:
+The buffer sits at a `createWithSeed` address derived from the crank's keypair, the seed
+`epoch-stakes` and the buffer program, so there is no buffer keypair. If a run dies midway, the
+next `crank` finds its buffer and closes it. The buffer program is one of two kinds:
 
 - **Your own [sigmabuffer](https://github.com/blueshift-gg/nanobuffer)**, if you pass its
   program address (`--sigmabuffer` / `SIGMABUFFER`, or the `sigmabuffer` client option). It must
-  be built with the crank's keypair as its authority. The buffer sits at a `createWithSeed`
-  address derived from that keypair and the epoch (seed `epoch-stakes-<epoch>`), so there is no
-  buffer keypair. It holds only the addresses, so `update` reads it from offset 0. If a run dies
-  midway, the next run finds that epoch's buffer, closes it and starts over.
-- **A loader-v3 buffer** otherwise, at a fresh keypair's address. This works for anyone with
-  nothing to deploy. The list starts after the buffer's 37-byte header.
+  be built with the crank's keypair as its authority. The buffer holds only the addresses, so
+  `update` reads it from offset 0.
+- **Loader-v3** otherwise. This works for anyone with nothing to deploy. The list starts after
+  the buffer's 37-byte header.
 
 ## Maintenance
 
 `crank` does nothing if `current` already holds the clock epoch. Otherwise it builds the list,
 grows the accounts if needed, and publishes. Safe to run on any schedule, from any number of
-machines.
+machines with different keypairs; runs sharing a keypair share its buffer, so run one at a time.
 
 - **Production:** [blueshift-gg/epoch-stakes-crank](https://github.com/blueshift-gg/epoch-stakes-crank)
   keeps mainnet, devnet and testnet current from a GitHub Actions cron job, with Telegram alerts.
@@ -146,7 +146,7 @@ machines.
 
 ### Costs (mainnet, about 690 staked validators)
 
-- **Per epoch:** about 26 transactions, roughly 0.00013 SOL in base fees plus any priority fees.
+- **Per epoch:** about 25 transactions, roughly 0.00013 SOL in base fees plus any priority fees.
   The temporary buffer needs about 0.16 SOL, which is refunded in the same run. `update` uses
   about 110k CU.
 - **One-time state accounts:** about 0.21 SOL each, paid by whoever cranks first. At the

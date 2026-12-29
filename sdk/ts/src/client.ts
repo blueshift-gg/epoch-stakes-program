@@ -3,7 +3,7 @@
  * through a buffer, and crank once per epoch.
  *
  * The list goes into your own sigmabuffer deployment if `sigmabuffer` is set
- * (no buffer keypair, no header, cheapest writes), or else into a loader-v3
+ * (no header, cheapest writes), or else into a loader-v3
  * buffer, which works for anyone with nothing to deploy.
  *
  * Quotes go in 4 KiB v1 transactions by default (`QUOTE_BATCH` addresses
@@ -30,7 +30,7 @@ import {
   createAddressWithSeed,
   createKeyPairSignerFromBytes,
   createTransactionMessage,
-  generateKeyPairSigner,
+  getAddressEncoder,
   getBase64EncodedWireTransaction,
   getBase64Encoder,
   getSignatureFromTransaction,
@@ -43,7 +43,6 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   setTransactionMessageLoadedAccountsDataSizeLimit,
   signTransactionMessageWithSigners,
-  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
 } from '@solana/kit';
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from '@solana-program/compute-budget';
 import {
@@ -52,7 +51,7 @@ import {
   getInitializeBufferInstruction,
   getWriteInstruction,
 } from '@solana-program/loader-v3';
-import { getCreateAccountInstruction, getCreateAccountWithSeedInstruction } from '@solana-program/system';
+import { getAllocateWithSeedInstruction, getTransferSolInstruction } from '@solana-program/system';
 import {
   BUFFER_METADATA_LEN,
   CAPACITY_SLACK,
@@ -67,7 +66,6 @@ import {
   updateComputeUnits,
 } from './constants.js';
 import {
-  EPOCH_STAKES_PROGRAM_ERROR__ALREADY_UPDATED,
   findCurrentPda,
   findPreviousPda,
   getGrowInstruction,
@@ -77,6 +75,10 @@ import {
 import { type Entry, encodeAddresses, sortCanonical } from './list.js';
 import { type StakeSet, decodeStakeSet } from './state.js';
 
+/** Fixed, so whatever an interrupted publish left behind is always found. Same as the Rust client's. */
+const BUFFER_SEED = 'epoch-stakes';
+/** Bytes per address in the list. */
+const ADDRESS_LEN = getAddressEncoder().fixedSize;
 /** Compute unit limit for v1 quote transactions. */
 const QUOTE_COMPUTE_UNITS = 50_000;
 /** Loaded account data limit for v1 quote transactions: program + program data (~21 KB), with room to grow. */
@@ -284,130 +286,113 @@ export class EpochStakesClient {
     }
   }
 
-  /** Publish `list`: write it to a buffer, `update` from it, then close the buffer (also on failure) to reclaim rent. */
+  /**
+   * Publish `list`: write it to the payer's buffer, then `update` from it and
+   * close it in one transaction. One publish at a time per payer.
+   */
   async publish(list: StakeList): Promise<Signature> {
-    return this.sigmabuffer ? this.publishViaSigmabuffer(list, this.sigmabuffer) : this.publishViaLoaderBuffer(list);
+    await this.recoverBuffer();
+    try {
+      return await this.uploadAndUpdate(list);
+    } catch (e) {
+      // Return the rent now, not at the next crank. `e` matters more.
+      await this.recoverBuffer().catch(() => {});
+      throw e;
+    }
   }
 
-  /** The sigmabuffer buffer's seed for `epoch`: a run that died midway leaves it where the next run finds it. */
-  static sigmabufferSeed(epoch: bigint): string {
-    return `epoch-stakes-${epoch}`;
+  /** The payer's one scratch buffer: its address, owner and `close`. */
+  private async buffer(): Promise<{ buffer: Address; owner: Address; close: Instruction }> {
+    const owner = this.sigmabuffer ?? LOADER_V3_PROGRAM_ADDRESS;
+    const buffer = await createAddressWithSeed({ baseAddress: this.payer.address, programAddress: owner, seed: BUFFER_SEED });
+    const close = this.sigmabuffer
+      ? this.sigmabufferInstruction(owner, buffer, new Uint8Array()) // empty data closes
+      : getCloseInstruction({ bufferOrProgramDataAccount: buffer, destinationAccount: this.payer.address, authority: this.payer });
+    return { buffer, owner, close };
   }
 
-  private async publishViaSigmabuffer(list: StakeList, program: Address): Promise<Signature> {
-    const bytes = encodeAddresses(list.entries);
-    const seed = EpochStakesClient.sigmabufferSeed(list.epoch);
-    const buffer = await createAddressWithSeed({ baseAddress: this.payer.address, programAddress: program, seed });
+  private sigmabufferInstruction(program: Address, buffer: Address, data: Uint8Array): Instruction {
     const accounts = [
       { address: buffer, role: AccountRole.WRITABLE },
       { address: this.payer.address, role: AccountRole.WRITABLE_SIGNER, signer: this.payer },
     ];
-    // Close is empty data; every lamport goes to the authority.
-    const close = () => this.send([{ programAddress: program, accounts, data: new Uint8Array() }]);
+    return { programAddress: program, accounts, data };
+  }
 
-    // Left over from an earlier run that died midway: start over.
-    const [existing] = await this.fetchRaw([buffer]);
-    if (existing) await close();
-    const lamports = await this.rpc.getMinimumBalanceForRentExemption(BigInt(bytes.length)).send();
-    await this.send([
-      getCreateAccountWithSeedInstruction({
-        payer: this.payer,
-        newAccount: buffer,
-        base: this.payer.address,
-        seed,
-        amount: lamports,
-        space: BigInt(bytes.length),
-        programAddress: program,
-      }),
-    ]);
+  /** Reclaim the buffer an interrupted publish left behind, if any. */
+  private async recoverBuffer(): Promise<void> {
+    const { buffer, owner, close } = await this.buffer();
+    const { value } = await this.rpc.getAccountInfo(buffer, { encoding: 'base64', commitment: 'confirmed' }).send();
+    // Any other owner means stray lamports, which don't block a publish.
+    if (value?.owner === owner) await this.send([close]);
+  }
 
-    // Write is `[bytes][offset: u32 LE]`; the list starts at byte 0.
+  private async uploadAndUpdate(list: StakeList): Promise<Signature> {
+    const bytes = encodeAddresses(list.entries);
+    const { buffer, owner, close } = await this.buffer();
+    const base = this.sigmabuffer ? 0 : BUFFER_METADATA_LEN;
+    const space = base + bytes.length;
+    const amount = await this.rpc.getMinimumBalanceForRentExemption(BigInt(space)).send();
     const write = (offset: number, chunk: Uint8Array): Instruction => {
+      if (!this.sigmabuffer) {
+        return getWriteInstruction({ bufferAccount: buffer, bufferAuthority: this.payer, offset, bytes: chunk });
+      }
+      // `[bytes][offset: u32 LE]`; the list starts at byte 0.
       const data = new Uint8Array(chunk.length + 4);
       data.set(chunk);
       new DataView(data.buffer).setUint32(chunk.length, offset, true);
-      return { programAddress: program, accounts, data };
+      return this.sigmabufferInstruction(owner, buffer, data);
     };
-    return this.withBuffer(
-      async () => {
-        await this.writeChunks(bytes, write);
-        return this.sendUpdate(list, buffer, 0);
-      },
-      close,
-    );
-  }
-
-  private async publishViaLoaderBuffer(list: StakeList): Promise<Signature> {
-    const bytes = encodeAddresses(list.entries);
-    const buffer = await generateKeyPairSigner();
-    const lamports = await this.rpc.getMinimumBalanceForRentExemption(BigInt(BUFFER_METADATA_LEN + bytes.length)).send();
     await this.send([
-      getCreateAccountInstruction({
-        payer: this.payer,
+      // Not `CreateAccountWithSeed`: it fails if anyone has sent lamports to
+      // the address. Closing refunds any surplus.
+      getTransferSolInstruction({ source: this.payer, destination: buffer, amount }),
+      getAllocateWithSeedInstruction({
         newAccount: buffer,
-        lamports,
-        space: BUFFER_METADATA_LEN + bytes.length,
-        programAddress: LOADER_V3_PROGRAM_ADDRESS,
+        baseAccount: this.payer,
+        base: this.payer.address,
+        seed: BUFFER_SEED,
+        space,
+        programAddress: owner,
       }),
-      getInitializeBufferInstruction({ sourceAccount: buffer.address, bufferAuthority: this.payer.address }),
+      ...(this.sigmabuffer ? [] : [getInitializeBufferInstruction({ sourceAccount: buffer, bufferAuthority: this.payer.address })]),
+      // The first address goes in the creating transaction: a payer that can't
+      // write to the buffer couldn't close it either, so its rent must not be
+      // committed.
+      write(0, bytes.subarray(0, ADDRESS_LEN)),
     ]);
-    const write = (offset: number, chunk: Uint8Array) =>
-      getWriteInstruction({ bufferAccount: buffer.address, bufferAuthority: this.payer, offset, bytes: chunk });
-    return this.withBuffer(
-      async () => {
-        await this.writeChunks(bytes, write);
-        return this.sendUpdate(list, buffer.address, BUFFER_METADATA_LEN);
-      },
-      () =>
-        this.send([
-          getCloseInstruction({ bufferOrProgramDataAccount: buffer.address, destinationAccount: this.payer.address, authority: this.payer }),
-        ]),
-    );
-  }
-
-  /** Run `use`, then `close` whether or not it succeeded; `use`'s error wins. */
-  private async withBuffer(use: () => Promise<Signature>, close: () => Promise<Signature>): Promise<Signature> {
-    let result: Signature | undefined;
-    let failure: unknown;
-    try {
-      result = await use();
-    } catch (e) {
-      failure = e;
-    }
-    await close();
-    if (failure !== undefined) throw failure;
-    return result!;
-  }
-
-  /** One write per `WRITE_BATCH` addresses, in parallel. */
-  private async writeChunks(bytes: Uint8Array, write: (offset: number, chunk: Uint8Array) => Instruction): Promise<void> {
     const offsets: number[] = [];
-    for (let o = 0; o < bytes.length; o += 32 * WRITE_BATCH) offsets.push(o);
-    await mapPool(offsets, this.concurrency, (o) => this.send([write(o, bytes.subarray(o, o + 32 * WRITE_BATCH))]));
-  }
-
-  private sendUpdate(list: StakeList, buffer: Address, offset: number): Promise<Signature> {
+    for (let o = ADDRESS_LEN; o < bytes.length; o += ADDRESS_LEN * WRITE_BATCH) offsets.push(o);
+    await mapPool(offsets, this.concurrency, (o) => this.send([write(o, bytes.subarray(o, o + ADDRESS_LEN * WRITE_BATCH))]));
     return this.send([
       getSetComputeUnitLimitInstruction({ units: updateComputeUnits(list.entries.length) }),
-      getUpdateInstruction({ addressList: buffer, offset }),
+      getUpdateInstruction({ addressList: buffer, offset: base }),
+      close,
     ]);
   }
 
   /**
-   * Bring `current` up to date with the clock epoch, if it isn't already. Safe
-   * to run repeatedly and concurrently with other crankers.
+   * Bring `current` up to date with the clock epoch, if it isn't already.
+   * Either way, reclaims the buffer an interrupted run left behind. Safe to run
+   * repeatedly and concurrently with crankers on other payers.
    */
   async crank(): Promise<CrankOutcome> {
     const { epoch } = await this.rpc.getEpochInfo({ commitment: 'confirmed' }).send();
     const { current } = await this.fetch();
-    if (current && current.epoch >= epoch) return { kind: 'upToDate', epoch: current.epoch };
+    if (current && current.epoch >= epoch) {
+      await this.recoverBuffer();
+      return { kind: 'upToDate', epoch: current.epoch };
+    }
     const list = await this.buildList();
     await this.ensureCapacity(list.entries.length);
     try {
       const signature = await this.publish(list);
       return { kind: 'updated', epoch: list.epoch, entries: list.entries.length, signature };
     } catch (e) {
-      if (isCustomError(e, EPOCH_STAKES_PROGRAM_ERROR__ALREADY_UPDATED)) return { kind: 'upToDate', epoch: list.epoch };
+      // Someone else landed it first, or ours landed unconfirmed. The error
+      // code can't tell: the System Program's "already in use" is also 0.
+      const landed = (await this.fetch().catch(() => null))?.current;
+      if (landed && landed.epoch >= list.epoch) return { kind: 'upToDate', epoch: landed.epoch };
       throw e;
     }
   }
@@ -452,10 +437,6 @@ function causes(e: unknown): unknown[] {
   const chain: unknown[] = [];
   for (let c: unknown = e; c && chain.length < 10; c = (c as { cause?: unknown }).cause) chain.push(c);
   return chain;
-}
-
-function isCustomError(e: unknown, code: number): boolean {
-  return causes(e).some((c) => isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) && c.context.code === code);
 }
 
 /** Kit's `SOLANA_ERROR__INSTRUCTION_ERROR__*` codes occupy 4615000..4615999. */
