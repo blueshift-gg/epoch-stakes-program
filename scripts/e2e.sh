@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # End-to-end test against a local solana-test-validator with short epochs.
-# Four epochs in a row, checking each publish and each rotation:
+# First, cranks through someone else's sigmabuffer must commit nothing. Then
+# four epochs in a row, checking each publish and each rotation:
 #   E    Rust crank via a sigmabuffer
 #   E+1  TS crank via a sigmabuffer
-#   E+2  Rust crank via a loader-v3 buffer
+#   E+2  Rust crank via a loader-v3 buffer, after killing one midway
 #   E+3  TS crank via a loader-v3 buffer
 #
 # Usage: scripts/e2e.sh   (after `cargo build-sbf --manifest-path program/Cargo.toml`)
@@ -56,7 +57,7 @@ solana-test-validator --reset --quiet --ledger "$LEDGER" --slots-per-epoch 64 \
 VALIDATOR=$!
 cleanup() {
   local status=$?
-  kill "$VALIDATOR" 2>/dev/null
+  kill "$VALIDATOR" 2>/dev/null || true
   wait "$VALIDATOR" 2>/dev/null || true
   rm -rf "$WORK"
   exit "$status"
@@ -74,23 +75,49 @@ next_epoch() { local e; e=$(epoch); wait_for_epoch $((e + 1)); sleep 2; }
 dump() { (cd sdk/ts && RPC_URL=$URL npx -s tsx scripts/dump.ts); }
 rust_crank() { target/debug/epoch-stakes-crank --url "$URL" --keypair "$PAYER" "$@"; }
 ts_crank() { (cd sdk/ts && node dist/bin/crank.js --url "$URL" --ws-url "$WS_URL" --keypair "$PAYER" "$@"); }
-# The sigmabuffer buffer for epoch $1 must be closed after its crank.
+LOADER=BPFLoaderUpgradeab1e11111111111111111111111
+# The payer's one buffer address under buffer program $1.
+buffer() { solana create-address-with-seed --from "$PAYER_ADDRESS" epoch-stakes "$1"; }
+# Stray lamports at the buffer address must not block the next crank.
+prefund_buffer() { solana -u "$URL" transfer --from "$PAYER" --allow-unfunded-recipient "$(buffer "$1")" 0.01 >/dev/null; }
+# Kill a crank once its loader-v3 buffer exists; the next one must reclaim it.
+rust_crank_after_kill() {
+  target/debug/epoch-stakes-crank --url "$URL" --keypair "$PAYER" >/dev/null &
+  local pid=$!
+  # Freeze the crank during each check, so it can't publish in between.
+  until buffer_is_open "$LOADER" --commitment processed; do
+    kill -CONT "$pid"
+    sleep 0.05
+    kill -STOP "$pid"
+  done
+  kill -9 "$pid"
+  wait "$pid" 2>/dev/null || true
+  # The next crank looks for the buffer at `confirmed`.
+  local deadline=$((SECONDS + 30))
+  until buffer_is_open "$LOADER" --commitment confirmed; do
+    [ "$SECONDS" -lt "$deadline" ] || { echo "the killed crank's buffer was never confirmed" >&2; return 1; }
+    sleep 0.2
+  done
+  rust_crank
+}
+buffer_is_open() { solana -u "$URL" account "$(buffer "$1")" "${@:2}" 2>/dev/null | grep -q "Owner: $1"; }
 assert_buffer_closed() {
-  local buffer
-  buffer=$(solana create-address-with-seed --from "$PAYER_ADDRESS" "epoch-stakes-$1" "$SIGMABUFFER")
-  if solana -u "$URL" account "$buffer" >/dev/null 2>&1; then
-    echo "sigmabuffer buffer $buffer for epoch $1 was left open" >&2
+  if solana -u "$URL" account "$(buffer "$1")" >/dev/null 2>&1; then
+    echo "the buffer under $1 was left open" >&2
     exit 1
   fi
 }
-# Publish the next epoch with `$@`, then check `previous` rotated from the last set.
+# Publish the next epoch through buffer program $1 with `${@:2}`, then check
+# `previous` rotated from the last set.
 crank_next_epoch() {
+  local owner=$1; shift
+  prefund_buffer "$owner"
   next_epoch
   local e; e=$(epoch)
   echo "== epoch $e: $*"
   "$@" | tee "$WORK/crank.log"
   grep -q "updated: epoch $e" "$WORK/crank.log"
-  assert_buffer_closed "$e"
+  assert_buffer_closed "$owner"
   cp "$WORK/after.json" "$WORK/before.json"
   dump >"$WORK/after.json"
   python3 - "$WORK/before.json" "$WORK/after.json" "$e" <<'PY'
@@ -105,16 +132,37 @@ else:
 PY
 }
 
+# Crank with `$1` through a sigmabuffer whose authority is another key: it
+# must fail on the first write and leave nothing locked in the buffer.
+assert_stranger_commits_nothing() (
+  PAYER="$WORK/stranger.json"
+  PAYER_ADDRESS=$(solana-keygen pubkey "$PAYER")
+  if "$1" --sigmabuffer "$SIGMABUFFER" >"$WORK/stranger.log" 2>&1; then
+    echo "$1 published through someone else's sigmabuffer" >&2
+    exit 1
+  fi
+  grep -q "Program $SIGMABUFFER failed: custom program error: 0x1" "$WORK/stranger.log"
+  assert_buffer_closed "$SIGMABUFFER"
+)
+
+solana-keygen new --no-bip39-passphrase -s -o "$WORK/stranger.json" >/dev/null
+solana -u "$URL" airdrop 100 "$(solana-keygen pubkey "$WORK/stranger.json")" >/dev/null
+next_epoch
+echo "== epoch $(epoch): Rust and TS cranks via someone else's sigmabuffer"
+assert_stranger_commits_nothing rust_crank
+assert_stranger_commits_nothing ts_crank
+
 next_epoch
 E=$(epoch)
 echo "== epoch $E: dump list (Rust + TS), then Rust crank via sigmabuffer"
 rust_crank --dump-list "$WORK/list-rs.bin"
 ts_crank --dump-list - >"$WORK/list-ts.bin"
 cmp "$WORK/list-rs.bin" "$WORK/list-ts.bin"
+prefund_buffer "$SIGMABUFFER"
 rust_crank --sigmabuffer "$SIGMABUFFER" | tee "$WORK/crank.log"
 grep -q "via sigmabuffer $SIGMABUFFER" "$WORK/crank.log"
 rust_crank --sigmabuffer "$SIGMABUFFER" | grep -q "up to date"
-assert_buffer_closed "$E"
+assert_buffer_closed "$SIGMABUFFER"
 dump | tee "$WORK/after.json"
 python3 - "$WORK/after.json" "$E" "$WORK/list-rs.bin" <<'PY'
 import json, sys
@@ -131,7 +179,7 @@ assert d["current"]["count"] >= 1 and d["current"]["sum"] == d["current"]["total
 assert d["previous"] is None, d   # no adjacent prior set: invalidated
 PY
 
-crank_next_epoch ts_crank --sigmabuffer "$SIGMABUFFER"
-crank_next_epoch rust_crank
-crank_next_epoch ts_crank
+crank_next_epoch "$SIGMABUFFER" ts_crank --sigmabuffer "$SIGMABUFFER"
+crank_next_epoch "$LOADER" rust_crank_after_kill
+crank_next_epoch "$LOADER" ts_crank
 echo "== e2e passed"

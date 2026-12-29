@@ -2,9 +2,8 @@
 //! publish it through a buffer, and crank once per epoch.
 //!
 //! The list goes into your own sigmabuffer deployment if
-//! [`EpochStakesClient::sigmabuffer`] is set (no buffer keypair, no header,
-//! cheapest writes), or else into a loader-v3 buffer, which works for anyone
-//! with nothing to deploy.
+//! [`EpochStakesClient::sigmabuffer`] is set (no header, cheapest writes), or
+//! else into a loader-v3 buffer, which works for anyone with nothing to deploy.
 //!
 //! Quotes go in 4 KiB v1 transactions by default ([`QUOTE_BATCH`] addresses
 //! each), falling back to 1232-byte v0 transactions ([`QUOTE_BATCH_LEGACY`])
@@ -31,7 +30,7 @@ use {
     solana_instruction::Instruction,
     solana_keypair::Keypair,
     solana_message::{Message, VersionedMessage, v1 as message_v1},
-    solana_pubkey::Pubkey,
+    solana_pubkey::{PUBKEY_BYTES, Pubkey},
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::{
         client_error::Error as ClientError,
@@ -39,6 +38,7 @@ use {
     },
     solana_signature::Signature,
     solana_signer::Signer,
+    solana_system_interface::instruction as system,
     solana_transaction::{Transaction, versioned::VersionedTransaction},
     std::{collections::BTreeSet, sync::Arc},
 };
@@ -50,6 +50,8 @@ pub const QUOTE_BATCH: usize = 120;
 pub const QUOTE_BATCH_LEGACY: usize = 32;
 /// Addresses per buffer `write` transaction (bounded by the tx size).
 pub const WRITE_BATCH: usize = 30;
+/// Fixed, so whatever an interrupted publish left behind is always found.
+const BUFFER_SEED: &str = "epoch-stakes";
 /// v1 transactions carry compute limits in the message, and the defaults are
 /// too small to load the program. A full 128-address quote uses ~15k CU.
 const QUOTE_COMPUTE_UNITS: u32 = 50_000;
@@ -171,11 +173,9 @@ impl EpochStakesClient {
     /// [`Self::quote`] with an explicit batch size and transaction format
     /// (`v1 = false` for v0), and no fallback.
     pub async fn quote_batched(&self, addresses: &[Pubkey], batch: usize, v1: bool) -> Result<Vec<u64>> {
-        let batches: Vec<Vec<u64>> = stream::iter(addresses.chunks(batch))
-            .map(|batch| self.simulate_quote(batch, v1))
-            .buffered(self.concurrency)
-            .try_collect()
-            .await?;
+        // Collected first: a borrowing closure inside the stream makes the future !Send.
+        let quotes: Vec<_> = addresses.chunks(batch).map(|batch| self.simulate_quote(batch, v1)).collect();
+        let batches: Vec<Vec<u64>> = stream::iter(quotes).buffered(self.concurrency).try_collect().await?;
         Ok(batches.concat())
     }
 
@@ -296,111 +296,97 @@ impl EpochStakesClient {
             }
             let steps = (target as usize - smallest).div_ceil(MAX_GROWTH).clamp(1, GROWS_PER_TX);
             let ixs = vec![instructions::grow(self.payer(), target); steps];
-            signatures.push(self.send(ixs, &[]).await?);
+            signatures.push(self.send(ixs).await?);
         }
     }
 
-    /// Publish `list`: write it to a buffer, `update` from it, then close the
-    /// buffer (also on failure) to reclaim its rent.
-    pub async fn publish(&self, list: &StakeList) -> Result<Signature> {
-        match self.sigmabuffer {
-            Some(program) => self.publish_via_sigmabuffer(list, program).await,
-            None => self.publish_via_loader_buffer(list).await,
-        }
+    /// The payer's one scratch buffer: its address, owner and `close`.
+    fn buffer(&self) -> (Pubkey, Pubkey, Instruction) {
+        let payer = self.payer();
+        let owner = self.sigmabuffer.unwrap_or(instructions::LOADER_V3_ID);
+        let buffer = Pubkey::create_with_seed(&payer, BUFFER_SEED, &owner).expect("seed of at most 32 bytes");
+        let close = match self.sigmabuffer {
+            Some(program) => sigmabuffer::close(program, buffer, payer),
+            None => loader_v3::close(buffer, payer, payer),
+        };
+        (buffer, owner, close)
     }
 
-    /// The sigmabuffer buffer for `epoch`: derived from the payer and the
-    /// epoch, so a run that died midway leaves it where the next run finds it.
-    pub fn sigmabuffer_seed(epoch: u64) -> String {
-        format!("epoch-stakes-{epoch}")
-    }
-
-    async fn publish_via_sigmabuffer(&self, list: &StakeList, program: Pubkey) -> Result<Signature> {
-        let bytes = list::encode_addresses(&list.entries);
-        let seed = Self::sigmabuffer_seed(list.epoch);
-        let buffer = sigmabuffer::buffer_address(&self.payer(), &seed, &program);
-        let close = || self.send(vec![sigmabuffer::close(program, buffer, self.payer())], &[]);
-
-        // Left over from an earlier run that died midway: start over.
-        if self.rpc.get_account_with_commitment(&buffer, self.rpc.commitment()).await?.value.is_some() {
-            close().await?;
+    /// Reclaim the buffer an interrupted publish left behind, if any.
+    async fn recover_buffer(&self) -> Result<()> {
+        let (buffer, owner, close) = self.buffer();
+        let account = self.rpc.get_account_with_commitment(&buffer, self.rpc.commitment()).await?.value;
+        // Any other owner means stray lamports, which don't block a publish.
+        if account.is_some_and(|account| account.owner == owner) {
+            self.send(vec![close]).await?;
         }
-        let lamports = self.rpc.get_minimum_balance_for_rent_exemption(bytes.len()).await?;
-        self.send(vec![sigmabuffer::create(self.payer(), &seed, lamports, bytes.len() as u64, program)], &[])
-            .await?;
-
-        let result = async {
-            self.write_chunks(&bytes, |offset, chunk| sigmabuffer::write(program, buffer, self.payer(), offset, chunk))
-                .await?;
-            self.send_update(list, buffer, 0).await
-        }
-        .await;
-
-        let closed = close().await;
-        let signature = result?;
-        closed?;
-        Ok(signature)
-    }
-
-    async fn publish_via_loader_buffer(&self, list: &StakeList) -> Result<Signature> {
-        let bytes = list::encode_addresses(&list.entries);
-        let buffer = Keypair::new();
-        let lamports = self
-            .rpc
-            .get_minimum_balance_for_rent_exemption(loader_v3::BUFFER_METADATA_LEN + bytes.len())
-            .await?;
-        self.send(
-            vec![
-                loader_v3::create_buffer_account(self.payer(), buffer.pubkey(), lamports, bytes.len()),
-                loader_v3::initialize_buffer(buffer.pubkey(), self.payer()),
-            ],
-            &[&buffer],
-        )
-        .await?;
-
-        let result = async {
-            self.write_chunks(&bytes, |offset, chunk| loader_v3::write(buffer.pubkey(), self.payer(), offset, chunk))
-                .await?;
-            self.send_update(list, buffer.pubkey(), loader_v3::BUFFER_METADATA_LEN as u32).await
-        }
-        .await;
-
-        let closed = self
-            .send(vec![loader_v3::close(buffer.pubkey(), self.payer(), self.payer())], &[])
-            .await;
-        let signature = result?;
-        closed?;
-        Ok(signature)
-    }
-
-    /// Send one write per [`WRITE_BATCH`] addresses, in parallel.
-    async fn write_chunks(&self, bytes: &[u8], write: impl Fn(u32, &[u8]) -> Instruction) -> Result<()> {
-        stream::iter(bytes.chunks(32 * WRITE_BATCH).enumerate())
-            .map(|(i, chunk)| self.send(vec![write((i * 32 * WRITE_BATCH) as u32, chunk)], &[]))
-            .buffer_unordered(self.concurrency)
-            .try_collect::<Vec<_>>()
-            .await?;
         Ok(())
     }
 
-    async fn send_update(&self, list: &StakeList, buffer: Pubkey, offset: u32) -> Result<Signature> {
-        self.send(
-            vec![
-                compute_budget::set_compute_unit_limit(compute_budget::update_compute_units(list.entries.len())),
-                instructions::update(buffer, offset),
-            ],
-            &[],
-        )
+    /// Publish `list`: write it to the payer's buffer, then `update` from it
+    /// and close it in one transaction. One publish at a time per payer.
+    pub async fn publish(&self, list: &StakeList) -> Result<Signature> {
+        self.recover_buffer().await?;
+        let result = self.upload_and_update(list).await;
+        if result.is_err() {
+            // Return the rent now, not at the next crank. The publish error
+            // matters more than this one.
+            let _ = self.recover_buffer().await;
+        }
+        result
+    }
+
+    async fn upload_and_update(&self, list: &StakeList) -> Result<Signature> {
+        let payer = self.payer();
+        let (buffer, owner, close) = self.buffer();
+        let bytes = list::encode_addresses(&list.entries);
+        let offset = if self.sigmabuffer.is_some() { 0 } else { loader_v3::BUFFER_METADATA_LEN };
+        let space = offset + bytes.len();
+        let rent = self.rpc.get_minimum_balance_for_rent_exemption(space).await?;
+        let write = |at: usize, chunk: &[u8]| match self.sigmabuffer {
+            Some(program) => sigmabuffer::write(program, buffer, payer, at as u32, chunk),
+            None => loader_v3::write(buffer, payer, at as u32, chunk),
+        };
+        // The first address goes in the creating transaction: a payer that
+        // can't write to the buffer couldn't close it either, so its rent must
+        // not be committed.
+        let (first, rest) = bytes.split_at(bytes.len().min(PUBKEY_BYTES));
+        // Not `create_account_with_seed`: it fails if anyone has sent lamports
+        // to the address. `close` refunds any surplus.
+        let mut create = vec![
+            system::transfer(&payer, &buffer, rent),
+            system::allocate_with_seed(&buffer, &payer, BUFFER_SEED, space as u64, &owner),
+        ];
+        if self.sigmabuffer.is_none() {
+            create.push(loader_v3::initialize_buffer(buffer, payer));
+        }
+        create.push(write(0, first));
+        self.send(create).await?;
+
+        let writes: Vec<_> = rest
+            .chunks(PUBKEY_BYTES * WRITE_BATCH)
+            .enumerate()
+            .map(|(i, chunk)| self.send(vec![write(first.len() + i * PUBKEY_BYTES * WRITE_BATCH, chunk)]))
+            .collect();
+        stream::iter(writes).buffer_unordered(self.concurrency).try_collect::<Vec<_>>().await?;
+
+        self.send(vec![
+            compute_budget::set_compute_unit_limit(compute_budget::update_compute_units(list.entries.len())),
+            instructions::update(buffer, offset as u32),
+            close,
+        ])
         .await
     }
 
     /// Bring `current` up to date with the clock epoch, if it isn't already.
-    /// Safe to run repeatedly and concurrently with other crankers: if
+    /// Either way, reclaims the buffer an interrupted run left behind. Safe to
+    /// run repeatedly and concurrently with crankers on other payers: if
     /// someone else lands the update first, this reports `UpToDate`.
     pub async fn crank(&self) -> Result<CrankOutcome> {
         let epoch = self.rpc.get_epoch_info().await?.epoch;
         if let (Some(current), _) = self.fetch().await? {
             if current.epoch >= epoch {
+                self.recover_buffer().await?;
                 return Ok(CrankOutcome::UpToDate { epoch: current.epoch });
             }
         }
@@ -408,21 +394,24 @@ impl EpochStakesClient {
         self.ensure_capacity(list.entries.len()).await?;
         match self.publish(&list).await {
             Ok(signature) => Ok(CrankOutcome::Updated { epoch: list.epoch, entries: list.entries.len(), signature }),
-            Err(Error::Rpc(e)) if is_already_updated(&e) => Ok(CrankOutcome::UpToDate { epoch: list.epoch }),
-            Err(e) => Err(e),
+            // Someone else landed it first, or ours landed unconfirmed.
+            Err(e) => match self.fetch().await {
+                Ok((Some(current), _)) if current.epoch >= list.epoch => {
+                    Ok(CrankOutcome::UpToDate { epoch: current.epoch })
+                }
+                _ => Err(e),
+            },
         }
     }
 
-    async fn send(&self, mut ixs: Vec<Instruction>, extra_signers: &[&Keypair]) -> Result<Signature> {
+    async fn send(&self, mut ixs: Vec<Instruction>) -> Result<Signature> {
         if let Some(price) = self.priority_fee {
             ixs.insert(0, compute_budget::set_compute_unit_price(price));
         }
-        let mut signers: Vec<&Keypair> = vec![&self.payer];
-        signers.extend_from_slice(extra_signers);
         let mut attempt = 0;
         loop {
             let blockhash = self.rpc.get_latest_blockhash().await?;
-            let tx = Transaction::new_signed_with_payer(&ixs, Some(&self.payer()), &signers, blockhash);
+            let tx = Transaction::new_signed_with_payer(&ixs, Some(&self.payer()), &[&*self.payer], blockhash);
             match self.rpc.send_and_confirm_transaction(&tx).await {
                 Ok(signature) => return Ok(signature),
                 // Program errors are deterministic; only retry transport /
@@ -434,12 +423,8 @@ impl EpochStakesClient {
     }
 }
 
-fn is_already_updated(e: &ClientError) -> bool {
-    use solana_rpc_client_api::client_error::ErrorKind;
-    let code = crate::ProgramError::AlreadyUpdated as u32;
-    let text = match e.kind() {
-        ErrorKind::TransactionError(t) => format!("{t:?}"),
-        other => format!("{other:?}"),
-    };
-    text.contains(&format!("Custom({code})"))
-}
+/// `crank` must stay spawnable on a multi-threaded runtime.
+const _: fn(&EpochStakesClient) = |client| {
+    fn assert_send(_: impl Send) {}
+    assert_send(client.crank());
+};
