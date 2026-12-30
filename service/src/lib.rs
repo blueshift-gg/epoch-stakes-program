@@ -9,3 +9,6 @@ pub mod config;
 pub mod schedule;
 pub mod health;
 pub mod alerts;
+pub mod http;
+pub mod metrics;
+pub mod telegram;
