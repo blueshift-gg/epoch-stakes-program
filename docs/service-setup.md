@@ -47,22 +47,30 @@ If Telegram is configured, this run also sends the 🛠 "deployed the crank's si
 
 ```sh
 cd /Users/elon/dev/blueshift/epoch-stakes-program
-gh secret set ${PREFIX}_CRANK_KEYPAIR < ~/keys/epoch-stakes-service-$NET.json
-gh secret set ${PREFIX}_RPC_URL --body "$RPC"
-# Once for all networks: KUBE_CONFIG (base64), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
+# This network's secrets live in the GitHub environment named after it.
+gh secret set CRANK_KEYPAIR --env $NET < ~/keys/epoch-stakes-service-$NET.json
+gh secret set RPC_URL --env $NET --body "$RPC"
+# Once, repo-wide: KUBE_CONFIG (base64), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
 # GHCR_TOKEN only if the shared ghcr-secret must be rewritten.
 ```
 
-In `k8s/networks/$NET.env`, set `SIGMABUFFER=$SIGMA`. On mainnet, also set `PRIORITY_FEE` to the
+`gh secret set --env` creates the environment if it is missing. For mainnet, open Settings →
+Environments → mainnet in the repo and add required reviewers, so every mainnet deploy waits for
+approval. Do this before mainnet is listed in `NETWORKS`.
+
+In `k8s/networks/$NET.env`, set `SIGMABUFFER=$SIGMA`. The deploy refuses to run without it, and the
+pod refuses to start without it. On mainnet, also set `PRIORITY_FEE` to the
 owner's value. Confirm `HOST`, create its DNS record, and open a PR to `master` with the change.
 
 ## 5. Enable the network and deploy
 
 ```sh
 gh variable set NETWORKS --body devnet     # later devnet,testnet, then devnet,testnet,edgenet, then devnet,testnet,edgenet,mainnet
+# Mainnet always deploys after the others went green, and waits for a reviewer.
 ```
 
-Then merge the env-file PR, or run "Deploy service" by hand from Actions.
+Then merge the env-file PR, or run "Deploy service" by hand from Actions on `master` (other
+branches only build). Each deploy ends by polling the pod's `/health` until it is 200.
 
 ## 6. Check it
 
@@ -76,8 +84,9 @@ On devnet, also run the release gate. Each check should turn red, then green aga
 
 - Set `LOW_BALANCE_SOL=100` in `devnet.env` and redeploy. Expect a 503 with a reason containing
   `below the threshold`, and one ⚠️ alert. Then restore the value and expect a 200.
-- Set `DEVNET_RPC_URL` to a URL that cannot be reached and redeploy. Within about 3 minutes, expect
-  a 503 starting `check failing:` and one ❌ alert. Then restore the URL and expect a 200 and a ✅
+- Set the devnet environment's `RPC_URL` to a URL that cannot be reached and redeploy (the deploy's
+  own `/health` wait fails, as it should). Within about 3 minutes, expect
+  a 503 starting `check failing:` and one ❌ alert after the second failed check. Then restore the URL and expect a 200 and a ✅
   alert.
 
 Add the network's `/health` URL to the uptime monitor. Then watch one epoch boundary: the 🔄 alert

@@ -1,11 +1,15 @@
 # Test, build and push the epoch-stakes-service image, then deploy one pod per
 # network listed in the repo variable NETWORKS (comma list, e.g.
-# "devnet,testnet,edgenet,mainnet"). With NETWORKS unset this only builds and pushes.
+# "devnet,testnet,edgenet,mainnet"). With NETWORKS unset this only builds and
+# pushes. Deploys run only from master.
 #
-# Secrets: KUBE_CONFIG (base64 kubeconfig); per network <PREFIX>_CRANK_KEYPAIR
-# (JSON byte array) and <PREFIX>_RPC_URL, PREFIX being DEVNET, TESTNET,
-# EDGENET or MAINNET; shared TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (optional); and
-# GHCR_TOKEN only when the shared ghcr-secret must be rewritten.
+# Each network deploys in its own GitHub environment, named after it, which
+# holds that network's secrets: CRANK_KEYPAIR (JSON byte array) and RPC_URL.
+# Shared secrets: KUBE_CONFIG (base64 kubeconfig), TELEGRAM_BOT_TOKEN and
+# TELEGRAM_CHAT_ID (optional), GHCR_TOKEN (only to rewrite the shared
+# ghcr-secret). Give the `mainnet` environment required reviewers: mainnet
+# deploys wait for a human, and only after every other listed network
+# deployed and went green.
 name: Deploy service
 
 on:
@@ -19,6 +23,7 @@ on:
       - "Cargo.lock"
       - "k8s/**"
       - ".github/workflows/deploy-service.yml"
+      - ".github/workflows/deploy-network.yml"
   workflow_dispatch:
 
 env:
@@ -34,7 +39,8 @@ jobs:
     outputs:
       image: ${{ steps.image.outputs.name }}
       matrix: ${{ steps.matrix.outputs.matrix }}
-      any: ${{ steps.matrix.outputs.any }}
+      others: ${{ steps.matrix.outputs.others }}
+      mainnet: ${{ steps.matrix.outputs.mainnet }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -45,13 +51,16 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, sys
-          names = [n.strip().lower() for n in os.environ.get("NETWORKS", "").split(",") if n.strip()]
+          names = list(dict.fromkeys(n.strip().lower() for n in os.environ.get("NETWORKS", "").split(",") if n.strip()))
           bad = [n for n in names if n not in ("devnet", "testnet", "edgenet", "mainnet")]
           if bad:
               sys.exit(f"NETWORKS has unknown networks: {bad}")
-          include = [{"network": n, "prefix": n.upper()} for n in dict.fromkeys(names)]
-          print("matrix=" + json.dumps({"include": include}))
-          print("any=" + ("true" if include else "false"))
+          others = [n for n in names if n != "mainnet"]
+          if "mainnet" in names and not others:
+              sys.exit("NETWORKS lists mainnet alone: mainnet deploys only after another network went green")
+          print("matrix=" + json.dumps({"network": others}))
+          print("others=" + ("true" if others else "false"))
+          print("mainnet=" + ("true" if "mainnet" in names else "false"))
           PY
 
       - name: Image name
@@ -86,82 +95,31 @@ jobs:
           cache-from: type=gha,scope=deploy-service
           cache-to: type=gha,mode=max,scope=deploy-service
 
+  # Every listed network but mainnet, each on its own: one failing never
+  # stops another.
   deploy:
     needs: build
-    if: needs.build.outputs.any == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    if: github.ref == 'refs/heads/master' && needs.build.outputs.others == 'true'
     strategy:
-      # One network failing never stops another.
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
-    concurrency:
-      group: deploy-service-${{ matrix.network }}
-      cancel-in-progress: false
-    env:
-      NETWORK_NAME: ${{ matrix.network }}
-      KUBECONFIG: ./kubeconfig.yaml
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy-network.yml
+    with:
+      network: ${{ matrix.network }}
+      image: ${{ needs.build.outputs.image }}
+    secrets: inherit
 
-      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
-
-      - name: Configure kubectl
-        env:
-          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
-        run: |
-          printf '%s' "$KUBE_CONFIG" | base64 -d > kubeconfig.yaml
-          chmod 600 kubeconfig.yaml
-
-      - name: Create secrets
-        env:
-          CRANK_KEYPAIR: ${{ secrets[format('{0}_CRANK_KEYPAIR', matrix.prefix)] }}
-          RPC_URL: ${{ secrets[format('{0}_RPC_URL', matrix.prefix)] }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GHCR_PASSWORD: ${{ secrets.GHCR_TOKEN }}
-          PREFIX: ${{ matrix.prefix }}
-          ACTOR: ${{ github.actor }}
-        run: |
-          if [ -z "$CRANK_KEYPAIR" ]; then echo "${PREFIX}_CRANK_KEYPAIR is not set" >&2; exit 1; fi
-          if [ -z "$RPC_URL" ]; then echo "${PREFIX}_RPC_URL is not set" >&2; exit 1; fi
-          args=(--from-literal=crank-keypair="$CRANK_KEYPAIR" --from-literal=rpc-url="$RPC_URL")
-          # Telegram only when both are set; otherwise alerts go to the log.
-          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            args+=(--from-literal=telegram-bot-token="$TELEGRAM_BOT_TOKEN" --from-literal=telegram-chat-id="$TELEGRAM_CHAT_ID")
-          fi
-          kubectl create secret generic "epoch-stakes-$NETWORK_NAME" "${args[@]}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-          # ghcr-secret is shared by every service in the namespace. Only (re)write it from a long-lived PAT
-          # (GHCR_TOKEN); never from the workflow's GITHUB_TOKEN, which expires within the hour and only covers
-          # this repo's packages, so it would break image pulls for every other service.
-          if [ -n "$GHCR_PASSWORD" ]; then
-            kubectl create secret docker-registry ghcr-secret \
-              --docker-server=ghcr.io \
-              --docker-username="$ACTOR" \
-              --docker-password="$GHCR_PASSWORD" \
-              --dry-run=client -o yaml | kubectl apply -f -
-          else
-            echo "GHCR_TOKEN not set: leaving the shared ghcr-secret as it is"
-          fi
-
-      - name: Deploy
-        env:
-          IMAGE_NAME: ${{ needs.build.outputs.image }}
-          TAG: ${{ github.sha }}
-        run: |
-          export REGISTRY IMAGE_NAME TAG
-          set -a
-          # shellcheck disable=SC1090
-          . "k8s/networks/$NETWORK_NAME.env"
-          set +a
-          if [ "$NETWORK" != "$NETWORK_NAME" ]; then echo "k8s/networks/$NETWORK_NAME.env sets NETWORK=$NETWORK" >&2; exit 1; fi
-          # Only these variables: anything else that looks like $X stays as written.
-          # shellcheck disable=SC2016
-          for f in deployment service ingress; do
-            envsubst '${REGISTRY} ${IMAGE_NAME} ${TAG} ${NETWORK} ${HOST} ${SIGMABUFFER} ${PRIORITY_FEE} ${LOW_BALANCE_SOL}' \
-              < "k8s/base/$f.yaml" | kubectl apply -f -
-          done
-          kubectl rollout status "deployment/epoch-stakes-$NETWORK_NAME" --timeout=5m
+  # Mainnet last: only once every other listed network deployed and went
+  # green, and (with required reviewers on its environment) a human approved.
+  deploy-mainnet:
+    needs: [build, deploy]
+    if: github.ref == 'refs/heads/master' && needs.build.outputs.mainnet == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy-network.yml
+    with:
+      network: mainnet
+      image: ${{ needs.build.outputs.image }}
+    secrets: inherit

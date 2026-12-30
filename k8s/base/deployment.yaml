@@ -41,9 +41,12 @@ spec:
               value: "${NETWORK}"
             - name: PORT
               value: "8080"
-            # Empty means unset: a loader-v3 buffer instead of a sigmabuffer.
+            # Required here: a loader-v3 buffer's address is random, so one a
+            # crash leaves open could never be found again to refund its rent.
             - name: SIGMABUFFER
               value: "${SIGMABUFFER}"
+            - name: REQUIRE_SIGMABUFFER
+              value: "true"
             # Micro-lamports per compute unit; empty means none.
             - name: PRIORITY_FEE
               value: "${PRIORITY_FEE}"

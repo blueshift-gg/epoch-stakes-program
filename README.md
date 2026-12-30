@@ -163,28 +163,38 @@ machines.
 A small Rust process per network. It reads the clock epoch and `current` every 60 seconds, and
 every 5 seconds from 30 seconds before an epoch boundary until `current` holds the new epoch. It
 turns slots into time with the cluster's measured slot duration (`getRecentPerformanceSamples`,
-400 ms if unavailable), since networks differ: edgenet's 9,000-slot epochs of about 190 ms last
-about 28 minutes. When
-`current` is behind it cranks, retrying failures with backoff (1 s doubling to 30 s).
+clamped to 100 ms to 1 s, 400 ms if unavailable), since networks differ: edgenet's 9,000-slot
+epochs of about 190 ms last about 28 minutes. When `current` is behind it cranks, retrying
+failures with backoff (1 s doubling to 30 s). A check also fails if the RPC node's slot has not
+advanced for a minute (a stuck node still answers).
 
-It sends the GitHub crank's Telegram alerts, deduplicated the same way, with alert state kept in
-memory (a restart may repeat one alert):
+It sends the GitHub crank's Telegram alerts, with alert state kept in memory (a restart may repeat
+one alert):
 
 - 🔄 the stake set rolled (with validator count, total stake and top-N for each threshold);
 - ⚠️ low balance, at most once a day, and again at once after a top-up and a new drop;
-- ❌ a failure when first seen or when it changes, then every 6 hours (numbers and addresses in
-  the error are ignored when comparing); ✅ when it recovers.
+- ❌ a failure from its second check in a row (or after a minute), once per distinct failure per
+  6 hours, so retries and alternating errors don't flood (numbers and addresses in the error are
+  ignored when comparing); ✅ when it recovers, only if a ❌ went out.
+
+Errors are redacted before they leave the process (logs, Telegram, `/health`): the RPC URL, and any
+other URL, becomes `<rpc>`, since RPC URLs often carry an API key. After a roll, a buffer that
+could not be closed is mentioned in the 🔄 alert; at startup the service closes its sigmabuffer
+buffers for the current and previous epoch if any were left open, refunding their rent. It exits
+cleanly on SIGTERM.
 
 It does not deploy its sigmabuffer: setup does that once with the TS crank, which sends the 🛠
 alert.
 
 `GET /health` (port 8080) answers **200** `{"epoch":N,"current":N,"balance_sol":x}` when the last
 successful check is less than 3 minutes old and `current` holds the clock epoch (or the epoch began
-less than 10 minutes ago) and the balance is at or above the threshold. Otherwise **503**
+less than 10 minutes ago, by the slot estimate but never less than this process has itself seen of
+the epoch) and the balance is at or above the threshold. Otherwise **503**
 `{"reason":"..."}`: the check is failing, `current` is behind past the grace period, or the
 balance is low. `GET /metrics` serves Prometheus gauges labeled with the network:
 `epoch_stakes_clock_epoch`, `epoch_stakes_current_epoch`, `epoch_stakes_lag_epochs`,
-`epoch_stakes_payer_balance_lamports`, `epoch_stakes_crank_duration_seconds` and
+`epoch_stakes_payer_balance_lamports`, `epoch_stakes_slot_duration_seconds`,
+`epoch_stakes_last_success_age_seconds`, `epoch_stakes_crank_duration_seconds` and
 `epoch_stakes_check_failures_consecutive`.
 
 | Variable (flag) | |
@@ -193,6 +203,7 @@ balance is low. `GET /metrics` serves Prometheus gauges labeled with the network
 | `CRANK_KEYPAIR` (`--keypair`) | required: the JSON byte array, or a path to a file holding one |
 | `NETWORK` (`--network`) | required: `mainnet`, `devnet`, `testnet` or `edgenet` (others get no explorer links) |
 | `SIGMABUFFER` | this key's sigmabuffer program; unset: a loader-v3 buffer |
+| `REQUIRE_SIGMABUFFER` | `true` refuses to start without `SIGMABUFFER` (set in k8s: a loader-v3 buffer a crash leaves open can't be found again) |
 | `PRIORITY_FEE` | micro-lamports per compute unit; unset: none |
 | `QUOTE_BATCH` | addresses per quote; default 120 |
 | `LOW_BALANCE_SOL` | alert and `/health` threshold; default 0.5 |
@@ -210,18 +221,25 @@ RPC_URL=https://api.devnet.solana.com CRANK_KEYPAIR=~/keys/crank.json NETWORK=de
 
 **Deploying it.** `.github/workflows/deploy-service.yml` runs on pushes to `master` that touch the
 service, the Rust SDK, the program, `k8s/` or the lockfile, and by hand. It tests, pushes
-`ghcr.io/<repo>-service:<sha>` and `:latest`, then deploys each network in the repo variable
-`NETWORKS` (comma list, e.g. `devnet,testnet,edgenet,mainnet`; unset deploys nothing), each on its own so
-one failing never stops another. It writes the k8s secret `epoch-stakes-<network>` from these
-GitHub Actions secrets and applies `k8s/base` with the values in `k8s/networks/<network>.env`
-(`HOST`, `SIGMABUFFER`, `PRIORITY_FEE`, `LOW_BALANCE_SOL`):
+`ghcr.io/<repo>-service:<sha>` and `:latest`, then, from `master` only, deploys each network in
+the repo variable `NETWORKS` (comma list, e.g. `devnet,testnet,edgenet,mainnet`; unset deploys
+nothing). The networks other than mainnet deploy each on its own, so one failing never stops
+another; mainnet deploys last, only after all of them succeeded (mainnet alone is refused). Each
+deploy (`.github/workflows/deploy-network.yml`) runs in the GitHub environment named after the
+network, writes the k8s secret `epoch-stakes-<network>`, applies `k8s/base` with the values in
+`k8s/networks/<network>.env` (`HOST`, `SIGMABUFFER`, which must be set, `PRIORITY_FEE`,
+`LOW_BALANCE_SOL`), waits for the rollout, then polls the pod's `/health` until it is 200 (5 minutes
+at most).
 
-| Secret | |
-|---|---|
-| `KUBE_CONFIG` | base64 kubeconfig |
-| `<PREFIX>_CRANK_KEYPAIR`, `<PREFIX>_RPC_URL` | per network, `PREFIX` being `DEVNET`, `TESTNET`, `EDGENET` or `MAINNET`; each network has its own new key |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | shared, optional |
-| `GHCR_TOKEN` | optional: only to rewrite the namespace's shared `ghcr-secret` |
+**Give the `mainnet` environment required reviewers** (Settings → Environments → mainnet → Required
+reviewers), so a mainnet deploy waits for a person to approve it.
+
+| Secret | Where | |
+|---|---|---|
+| `CRANK_KEYPAIR`, `RPC_URL` | each network's environment (`devnet`, `testnet`, `edgenet`, `mainnet`) | each network has its own new key |
+| `KUBE_CONFIG` | repo | base64 kubeconfig |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | repo | optional |
+| `GHCR_TOKEN` | repo | optional: only to rewrite the namespace's shared `ghcr-secret` |
 
 The pod runs with `replicas: 1` and `strategy: Recreate`. Its liveness probe is a TCP check, not
 `/health`, so a low balance never restarts it, and there is no readiness probe, so a red pod still
