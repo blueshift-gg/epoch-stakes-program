@@ -11,10 +11,10 @@ use {
     clap::Parser,
     epoch_stakes_sdk::{cli::load_keypair, client::EpochStakesClient},
     epoch_stakes_service::{
-        alerts::Alerts,
+        alerts::{Alerts, redact},
         config::{Args, Config},
         http::{Shared, router},
-        run::run,
+        run::{Context, run},
         telegram::Notifier,
     },
     solana_signer::Signer,
@@ -80,5 +80,54 @@ async fn main() -> ExitCode {
         std::process::exit(1);
     });
 
-    run(client, shared, Alerts::new(&config.network, payer.pubkey()), Notifier::new(config.telegram)).await
+    close_leftover_buffers(&client, &config.rpc_url).await;
+
+    let context = Context { network: config.network.clone(), low_balance: config.low_balance, rpc_url: config.rpc_url.clone() };
+    let alerts = Alerts::new(&config.network, payer.pubkey());
+    tokio::select! {
+        never = run(client, shared, context, alerts, Notifier::new(config.telegram)) => match never {},
+        signal = shutdown_signal() => {
+            tracing::info!("{signal}: shutting down");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Close this payer's sigmabuffer buffers for the current and previous epoch
+/// if a crash or a failed close left them open, refunding their rent. Best
+/// effort: failures are logged and the next start tries again.
+async fn close_leftover_buffers(client: &EpochStakesClient, rpc_url: &str) {
+    if client.sigmabuffer.is_none() {
+        return;
+    }
+    let epoch = match client.rpc().get_epoch_info().await {
+        Ok(info) => info.epoch,
+        Err(e) => {
+            tracing::warn!("leftover buffers: reading the epoch: {}", redact(&e.to_string(), rpc_url));
+            return;
+        }
+    };
+    for epoch in [epoch.saturating_sub(1), epoch] {
+        match client.close_leftover_sigmabuffer(epoch).await {
+            Ok(Some(signature)) => tracing::info!("closed the leftover buffer for epoch {epoch}, signature {signature}"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("leftover buffer for epoch {epoch}: {}", redact(&e.to_string(), rpc_url)),
+        }
+    }
+}
+
+/// SIGTERM (k8s stopping the pod) or Ctrl-C.
+async fn shutdown_signal() -> &'static str {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(e) => {
+            tracing::warn!("cannot listen for SIGTERM: {e}");
+            let _ = tokio::signal::ctrl_c().await;
+            return "SIGINT";
+        }
+    };
+    tokio::select! {
+        _ = term.recv() => "SIGTERM",
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+    }
 }

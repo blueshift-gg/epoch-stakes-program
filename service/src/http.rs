@@ -40,7 +40,7 @@ async fn health_handler(State(shared): State<Arc<Shared>>) -> impl IntoResponse 
 }
 
 async fn metrics_handler(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    let text = render(&shared.network, &shared.status());
+    let text = render(&shared.network, &shared.status(), Instant::now());
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text)
 }
 
@@ -72,7 +72,7 @@ mod tests {
         let (code, body) = get(router(shared.clone()), "/health").await;
         assert_eq!((code, body["reason"].as_str()), (503, Some("no check has completed yet")));
         shared.status.lock().unwrap().record_success(
-            Observation { epoch: 3, current: Some(3), balance: 2, slot_index: 0, slots_in_epoch: 10, slot_duration: SLOT_DURATION },
+            Observation { epoch: 3, current: Some(3), balance: 2, slot_index: 0, slots_in_epoch: 10, slot_duration: SLOT_DURATION, absolute_slot: 1 },
             Instant::now(),
         );
         let (code, body) = get(router(shared), "/health").await;

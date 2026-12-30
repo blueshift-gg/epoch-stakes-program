@@ -6,9 +6,11 @@ use std::time::Duration;
 /// `getRecentPerformanceSamples`). Networks differ: edgenet's slots are about
 /// 190 ms.
 pub const SLOT_DURATION: Duration = Duration::from_millis(400);
-/// Bounds on a measured slot duration, against nonsense samples.
-pub const MIN_SLOT_DURATION: Duration = Duration::from_millis(20);
-pub const MAX_SLOT_DURATION: Duration = Duration::from_secs(2);
+/// Bounds on a measured slot duration, against nonsense samples. A short
+/// estimate stretches the grace period, so `/health` also bounds time into
+/// the epoch by its own clock.
+pub const MIN_SLOT_DURATION: Duration = Duration::from_millis(100);
+pub const MAX_SLOT_DURATION: Duration = Duration::from_secs(1);
 /// Sleep between checks far from an epoch boundary.
 pub const NORMAL_INTERVAL: Duration = Duration::from_secs(60);
 /// Sleep between checks near a boundary, or while `current` is behind.
@@ -35,6 +37,8 @@ pub struct Observation {
     /// The cluster's measured slot duration ([`SLOT_DURATION`] if unknown),
     /// to turn slots into wall time.
     pub slot_duration: Duration,
+    /// The RPC node's slot, from `getEpochInfo`: it must keep advancing.
+    pub absolute_slot: u64,
 }
 
 /// Average slot duration over performance samples of `(slots, seconds)`,
@@ -101,7 +105,7 @@ mod tests {
     use super::*;
 
     fn obs(current: Option<u64>, slot_index: u64) -> Observation {
-        Observation { epoch: 10, current, balance: 1, slot_index, slots_in_epoch: 432_000, slot_duration: SLOT_DURATION }
+        Observation { epoch: 10, current, balance: 1, slot_index, slots_in_epoch: 432_000, slot_duration: SLOT_DURATION, absolute_slot: 1 }
     }
 
     #[test]
@@ -158,6 +162,7 @@ mod tests {
             slot_index,
             slots_in_epoch: 9_000,
             slot_duration: Duration::from_millis(190),
+            absolute_slot: 1,
         }
     }
 
@@ -179,8 +184,9 @@ mod tests {
         // Nothing usable: the caller keeps its estimate.
         assert_eq!(slot_duration_from_samples([]), None);
         assert_eq!(slot_duration_from_samples([(0, 60), (10, 0)]), None);
-        // Absurd values are clamped.
-        assert_eq!(slot_duration_from_samples([(1, 60)]), Some(MAX_SLOT_DURATION));
-        assert_eq!(slot_duration_from_samples([(1_000_000, 60)]), Some(MIN_SLOT_DURATION));
+        // Absurd values are clamped to 100 ms..1 s: a bad 20 ms sample must
+        // not stretch the grace period five-fold.
+        assert_eq!(slot_duration_from_samples([(3_000, 60)]), Some(Duration::from_millis(100)));
+        assert_eq!(slot_duration_from_samples([(1, 60)]), Some(Duration::from_secs(1)));
     }
 }

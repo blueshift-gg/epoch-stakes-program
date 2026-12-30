@@ -6,7 +6,7 @@
 
 use {
     crate::{
-        alerts::{Alerts, describe, roll_message},
+        alerts::{Alerts, describe, escape_html, redact, roll_message},
         health::Status,
         http::Shared,
         schedule::{Observation, SLOT_DURATION, next_sleep, slot_duration_from_samples},
@@ -70,6 +70,7 @@ pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailu
             slot_index: info.slot_index,
             slots_in_epoch: info.slots_in_epoch,
             slot_duration,
+            absolute_slot: info.absolute_slot,
         };
         if !observation.holds_epoch() {
             let started = Instant::now();
@@ -96,23 +97,41 @@ pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailu
     }
 }
 
+/// What `apply` needs to know about this process.
+#[derive(Clone, Debug)]
+pub struct Context {
+    pub network: String,
+    /// Lamports.
+    pub low_balance: u64,
+    /// Redacted from every error before it is recorded, logged or alerted.
+    pub rpc_url: String,
+}
+
 /// Record a check's result into `status` and return the alerts it calls for,
-/// in sending order: roll, low balance, then failure or recovery.
+/// in sending order: roll, low balance, then failure or recovery. A success
+/// whose RPC slot has stopped advancing counts as a failure. Error text is
+/// redacted ([`redact`]) before it goes anywhere.
 pub fn apply(
     result: Result<CheckReport, CheckFailure>,
     status: &mut Status,
     alerts: &mut Alerts,
-    network: &str,
-    low_balance: u64,
+    context: &Context,
     now: Instant,
 ) -> Vec<String> {
+    let network = context.network.as_str();
     let (outcome, crank_duration, balance, error) = match result {
-        Ok(report) => {
-            status.record_success(report.observation, now);
-            (report.outcome, report.crank_duration, Some(report.observation.balance), None)
-        }
+        Ok(report) => match status.slot_progress(report.observation.absolute_slot, now) {
+            Ok(()) => {
+                status.record_success(report.observation, now);
+                (report.outcome, report.crank_duration, Some(report.observation.balance), None)
+            }
+            Err(stuck) => {
+                status.record_failure(stuck.clone(), now);
+                (report.outcome, report.crank_duration, Some(report.observation.balance), Some(stuck))
+            }
+        },
         Err(failure) => {
-            let text = describe(&failure.error);
+            let text = redact(&describe(&failure.error), &context.rpc_url);
             status.record_failure(text.clone(), now);
             (failure.outcome, failure.crank_duration, failure.balance, Some(text))
         }
@@ -122,15 +141,21 @@ pub fn apply(
     }
     let mut messages = Vec::new();
     match &outcome {
-        Some(CrankOutcome::Updated { list, signature }) => {
+        Some(CrankOutcome::Updated { list, signature, buffer_left_open }) => {
             tracing::info!("{network}: rolled to epoch {}, {} vote accounts, signature {signature}", list.epoch, list.entries.len());
-            messages.push(roll_message(network, list, &signature.to_string()));
+            let mut message = roll_message(network, list, &signature.to_string());
+            if let Some(e) = buffer_left_open {
+                let e = redact(e, &context.rpc_url);
+                tracing::warn!("{network}: the buffer was left open (closed at the next start): {e}");
+                message.push_str(&format!("\n⚠️ The buffer was left open: <pre>{}</pre>", escape_html(&e)));
+            }
+            messages.push(message);
         }
         Some(CrankOutcome::UpToDate { epoch }) => tracing::info!("{network}: up to date at epoch {epoch} (another crank won)"),
         None => {}
     }
     if let Some(balance) = balance {
-        messages.extend(alerts.balance(balance, low_balance, now));
+        messages.extend(alerts.balance(balance, context.low_balance, now));
     }
     match error {
         Some(text) => {
@@ -149,7 +174,13 @@ pub fn apply(
 
 /// Check, record, alert and sleep, forever. Alerts go out from their own
 /// task, in order, so a slow Telegram never delays a check.
-pub async fn run(client: EpochStakesClient, shared: Arc<Shared>, mut alerts: Alerts, notifier: Notifier) -> ! {
+pub async fn run(
+    client: EpochStakesClient,
+    shared: Arc<Shared>,
+    context: Context,
+    mut alerts: Alerts,
+    notifier: Notifier,
+) -> ! {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         while let Some(message) = receiver.recv().await {
@@ -160,7 +191,7 @@ pub async fn run(client: EpochStakesClient, shared: Arc<Shared>, mut alerts: Ale
         let result = check(&client).await;
         let (messages, sleep) = {
             let mut status = shared.status();
-            let messages = apply(result, &mut status, &mut alerts, &shared.network, shared.low_balance, Instant::now());
+            let messages = apply(result, &mut status, &mut alerts, &context, Instant::now());
             (messages, next_sleep(status.observation.as_ref(), status.consecutive_failures))
         };
         for message in messages {
@@ -173,6 +204,7 @@ pub async fn run(client: EpochStakesClient, shared: Arc<Shared>, mut alerts: Ale
 }
 
 #[cfg(test)]
+#[allow(clippy::result_large_err)]
 mod tests {
     use {
         super::*,
@@ -183,61 +215,110 @@ mod tests {
     };
 
     const LOW: u64 = 500_000_000;
+    const RPC: &str = "https://rpc.example.com/?api-key=SECRET123";
 
-    fn obs(current: Option<u64>, balance: u64) -> Observation {
-        Observation { epoch: 7, current, balance, slot_index: 3, slots_in_epoch: 64, slot_duration: SLOT_DURATION }
+    fn context() -> Context {
+        Context { network: "devnet".into(), low_balance: LOW, rpc_url: RPC.into() }
     }
 
-    fn updated() -> CrankOutcome {
+    fn obs(current: Option<u64>, balance: u64, absolute_slot: u64) -> Observation {
+        Observation { epoch: 7, current, balance, slot_index: 3, slots_in_epoch: 64, slot_duration: SLOT_DURATION, absolute_slot }
+    }
+
+    fn updated(buffer_left_open: Option<String>) -> CrankOutcome {
         let entries = vec![Entry { address: Pubkey::new_unique(), stake: 10 }];
-        CrankOutcome::Updated { list: StakeList { epoch: 7, total_stake: 10, entries }, signature: Signature::default() }
+        CrankOutcome::Updated { list: StakeList { epoch: 7, total_stake: 10, entries }, signature: Signature::default(), buffer_left_open }
+    }
+
+    fn failed(message: &str) -> Result<CheckReport, CheckFailure> {
+        Err(CheckFailure { error: Error::Quote(message.into()), balance: None, outcome: None, crank_duration: None })
+    }
+
+    fn ok(observation: Observation, outcome: Option<CrankOutcome>) -> Result<CheckReport, CheckFailure> {
+        Ok(CheckReport { observation, outcome, crank_duration: outcome_duration() })
+    }
+
+    fn outcome_duration() -> Option<Duration> {
+        Some(Duration::from_secs(2))
     }
 
     #[test]
-    fn success_records_and_alerts_roll_then_low_balance_then_recovery() {
-        let (mut status, mut alerts, t) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now());
-        let failed = CheckFailure { error: Error::Quote("boom".into()), balance: None, outcome: None, crank_duration: None };
-        let sent = apply(Err(failed), &mut status, &mut alerts, "devnet", LOW, t);
+    fn failures_alert_from_the_second_then_roll_low_balance_and_recovery() {
+        let (mut status, mut alerts, t, c) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now(), context());
+        assert!(apply(failed("boom"), &mut status, &mut alerts, &c, t).is_empty());
+        let sent = apply(failed("boom"), &mut status, &mut alerts, &c, t + Duration::from_secs(1));
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("crank failed") && sent[0].contains("boom"));
-        assert_eq!((status.consecutive_failures, status.last_error.as_deref()), (1, Some("quote simulation failed: boom")));
+        assert_eq!((status.consecutive_failures, status.last_error.as_deref()), (2, Some("quote simulation failed: boom")));
 
-        let report = CheckReport {
-            observation: obs(Some(7), 1),
-            outcome: Some(updated()),
-            crank_duration: Some(Duration::from_secs(2)),
-        };
-        let sent = apply(Ok(report), &mut status, &mut alerts, "devnet", LOW, t);
+        let sent = apply(ok(obs(Some(7), 1, 10), Some(updated(None))), &mut status, &mut alerts, &c, t + Duration::from_secs(2));
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(sent[0].contains("rolled epoch stakes to epoch <b>7</b>"));
         assert!(sent[1].contains("crank balance is low"));
         assert!(sent[2].contains("recovered"));
-        assert_eq!((status.consecutive_failures, status.observation), (0, Some(obs(Some(7), 1))));
+        assert_eq!((status.consecutive_failures, status.observation), (0, Some(obs(Some(7), 1, 10))));
         assert_eq!(status.crank_duration, Some(Duration::from_secs(2)));
     }
 
     #[test]
+    fn the_rpc_url_never_leaves_the_process() {
+        let (mut status, mut alerts, t, c) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now(), context());
+        let text = format!("error sending request for url ({RPC}): operation timed out");
+        apply(failed(&text), &mut status, &mut alerts, &c, t);
+        let sent = apply(failed(&text), &mut status, &mut alerts, &c, t + Duration::from_secs(1));
+        let error = status.last_error.clone().unwrap();
+        assert!(!error.contains("SECRET123") && error.contains("<rpc>"), "{error}");
+        assert!(!sent[0].contains("SECRET123") && sent[0].contains("&lt;rpc&gt;"), "{}", sent[0]);
+        let h = crate::health::health(&status, t + Duration::from_secs(1), LOW);
+        assert!(!h.body.to_string().contains("SECRET123"), "{}", h.body);
+    }
+
+    #[test]
     fn a_failure_after_a_roll_still_alerts_the_roll_and_balance() {
-        let (mut status, mut alerts, t) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now());
-        let failed = CheckFailure {
-            error: Error::Quote("balance read failed".into()),
-            balance: Some(1),
-            outcome: Some(updated()),
-            crank_duration: Some(Duration::from_secs(3)),
+        let (mut status, mut alerts, t, c) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now(), context());
+        let failure = || {
+            Err(CheckFailure {
+                error: Error::Quote("balance read failed".into()),
+                balance: Some(1),
+                outcome: Some(updated(None)),
+                crank_duration: Some(Duration::from_secs(3)),
+            })
         };
-        let sent = apply(Err(failed), &mut status, &mut alerts, "devnet", LOW, t);
-        assert_eq!(sent.len(), 3, "{sent:?}");
+        apply(failure(), &mut status, &mut alerts, &c, t);
+        let sent = apply(failure(), &mut status, &mut alerts, &c, t + Duration::from_secs(1));
+        assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].contains("rolled"));
-        assert!(sent[1].contains("crank balance is low"));
-        assert!(sent[2].contains("crank failed"));
+        assert!(sent[1].contains("crank failed"));
         assert_eq!(status.crank_duration, Some(Duration::from_secs(3)));
     }
 
     #[test]
+    fn a_buffer_left_open_is_mentioned_in_the_roll_alert() {
+        let (mut status, mut alerts, t, c) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now(), context());
+        let sent = apply(ok(obs(Some(7), LOW, 10), Some(updated(Some("close failed".into())))), &mut status, &mut alerts, &c, t);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("rolled") && sent[0].contains("buffer was left open") && sent[0].contains("close failed"));
+    }
+
+    #[test]
+    fn a_stuck_rpc_fails_the_check() {
+        let (mut status, mut alerts, t, c) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now(), context());
+        apply(ok(obs(Some(7), LOW, 10), None), &mut status, &mut alerts, &c, t);
+        apply(ok(obs(Some(7), LOW, 10), None), &mut status, &mut alerts, &c, t + Duration::from_secs(30));
+        assert_eq!(status.consecutive_failures, 0);
+        apply(ok(obs(Some(7), LOW, 10), None), &mut status, &mut alerts, &c, t + Duration::from_secs(60));
+        assert_eq!(status.consecutive_failures, 1);
+        assert!(status.last_error.as_deref().unwrap().starts_with("RPC is stuck"));
+        // The last good observation is kept, not the stuck one's time.
+        assert_eq!(status.observed_at, Some(t + Duration::from_secs(30)));
+        apply(ok(obs(Some(7), LOW, 11), None), &mut status, &mut alerts, &c, t + Duration::from_secs(65));
+        assert_eq!(status.consecutive_failures, 0);
+    }
+
+    #[test]
     fn up_to_date_and_funded_sends_nothing() {
-        let (mut status, mut alerts, t) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now());
-        let report = CheckReport { observation: obs(Some(7), LOW), outcome: None, crank_duration: None };
-        assert!(apply(Ok(report), &mut status, &mut alerts, "devnet", LOW, t).is_empty());
-        assert_eq!(status.observation, Some(obs(Some(7), LOW)));
+        let (mut status, mut alerts, t, c) = (Status::default(), Alerts::new("devnet", Pubkey::default()), Instant::now(), context());
+        assert!(apply(ok(obs(Some(7), LOW, 10), None), &mut status, &mut alerts, &c, t).is_empty());
+        assert_eq!(status.observation, Some(obs(Some(7), LOW, 10)));
     }
 }

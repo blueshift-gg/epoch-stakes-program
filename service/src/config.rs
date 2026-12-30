@@ -36,6 +36,11 @@ pub struct Args {
     /// Unset: a loader-v3 buffer.
     #[arg(long, env = "SIGMABUFFER", value_name = "PROGRAM")]
     pub sigmabuffer: Option<String>,
+    /// Refuse to start without SIGMABUFFER ("true" in k8s): a loader-v3
+    /// buffer's address is random, so a buffer a crash leaves open can't be
+    /// found again to refund its rent.
+    #[arg(long, env = "REQUIRE_SIGMABUFFER")]
+    pub require_sigmabuffer: Option<String>,
     /// Alert, and turn `/health` red, below this balance in SOL (default 0.5).
     #[arg(long, env = "LOW_BALANCE_SOL")]
     pub low_balance_sol: Option<String>,
@@ -113,6 +118,14 @@ impl Config {
         }
         let sigmabuffer =
             epoch_stakes_sdk::cli::optional_pubkey(args.sigmabuffer.as_deref()).map_err(|e| format!("SIGMABUFFER: {e}"))?;
+        let require_sigmabuffer = match present(&args.require_sigmabuffer).map(str::to_lowercase).as_deref() {
+            None | Some("false" | "0" | "no") => false,
+            Some("true" | "1" | "yes") => true,
+            Some(other) => return Err(format!("REQUIRE_SIGMABUFFER must be true or false, not \"{other}\"")),
+        };
+        if require_sigmabuffer && sigmabuffer.is_none() {
+            return Err("SIGMABUFFER is required here (REQUIRE_SIGMABUFFER is set)".into());
+        }
         let low_balance = present(&args.low_balance_sol)
             .map(|s| parse_sol(s, "LOW_BALANCE_SOL"))
             .transpose()?
@@ -195,6 +208,16 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!((c.priority_fee, c.sigmabuffer, c.low_balance, c.port), (None, None, 500_000_000, 8080));
+    }
+
+    #[test]
+    fn sigmabuffer_can_be_required() {
+        assert!(Config::from_args(args(&["--require-sigmabuffer", "true"])).unwrap_err().contains("SIGMABUFFER"));
+        assert!(Config::from_args(args(&["--require-sigmabuffer", "true", "--sigmabuffer", " "])).is_err());
+        let program = epoch_stakes_sdk::PROGRAM_ID.to_string();
+        assert!(Config::from_args(args(&["--require-sigmabuffer", "true", "--sigmabuffer", &program])).is_ok());
+        assert!(Config::from_args(args(&["--require-sigmabuffer", ""])).is_ok());
+        assert!(Config::from_args(args(&["--require-sigmabuffer", "maybe"])).is_err());
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Alert text and dedup, as the GitHub crank (`epoch-stakes-crank`'s
 //! `main.ts` and `notify.ts`).
 //!
-//! - a failure alerts when first seen, when it changes, and every
-//!   [`ERROR_REPEAT`] while it persists; the first good check after says the
-//!   network recovered;
+//! - a failure alerts from its second check in a row (or after a minute),
+//!   once per distinct failure per [`ERROR_REPEAT`], so retries and
+//!   alternating errors don't flood; the first good check after an alert says
+//!   the network recovered;
 //! - a low balance alerts at most once per [`LOW_BALANCE_REPEAT`], and again
 //!   at once after a top-up and a new drop;
 //! - rolls always alert: once per epoch at most.
@@ -17,7 +18,10 @@ use {
         state::Threshold,
     },
     solana_pubkey::Pubkey,
-    std::time::{Duration, Instant},
+    std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    },
 };
 
 pub const ERROR_REPEAT: Duration = Duration::from_secs(6 * 60 * 60);
@@ -26,6 +30,9 @@ pub const LOW_BALANCE_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
 const DESCRIBE_LIMIT: usize = 3000;
 /// Simulation log lines kept in a failure.
 const DESCRIBE_LOGS: usize = 8;
+/// A failure alerts only from this many in a row, or after [`FAILURE_GRACE`].
+pub const FAILURES_BEFORE_ALERT: u32 = 2;
+pub const FAILURE_GRACE: Duration = Duration::from_secs(60);
 /// Base58 runs at least this long are addresses, signatures or blockhashes.
 const MIN_BASE58_RUN: usize = 32;
 
@@ -98,6 +105,26 @@ pub fn describe(error: &Error) -> String {
     text.chars().take(DESCRIBE_LIMIT).collect()
 }
 
+/// `text` with the RPC URL, and any other URL, replaced by `<rpc>`: error
+/// text leaves the process (logs, Telegram, the public `/health`), and an
+/// RPC URL often carries an API key.
+pub fn redact(text: &str, rpc_url: &str) -> String {
+    let rpc_url = rpc_url.trim_end_matches('/');
+    let text = if rpc_url.is_empty() { text.to_string() } else { text.replace(rpc_url, "<rpc>") };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = ["http://", "https://", "ws://", "wss://"].iter().filter_map(|p| rest.find(p)).min() {
+        out.push_str(&rest[..start]);
+        let url = &rest[start..];
+        let end = url.find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | '<' | ',')).unwrap_or(url.len());
+        out.push_str("<rpc>");
+        rest = &url[end..];
+    }
+    out.push_str(rest);
+    // What's left of a redacted URL's normalized tail, e.g. `<rpc>/`.
+    out.replace("<rpc>/", "<rpc>")
+}
+
 fn is_base58(c: char) -> bool {
     c.is_ascii_alphanumeric() && !matches!(c, '0' | 'O' | 'I' | 'l')
 }
@@ -148,35 +175,55 @@ pub struct Alerts {
     /// The network name, HTML-escaped.
     name: String,
     payer: Pubkey,
-    /// The last failure alerted (its dedup key), and when. Cleared by a good
-    /// check.
-    error: Option<(String, Instant)>,
+    /// Failure dedup keys alerted in the last [`ERROR_REPEAT`], and when.
+    alerted_keys: HashMap<String, Instant>,
+    /// Failures in a row, and when the first of them happened.
+    failing: Option<(u32, Instant)>,
+    /// Whether a failure alert went out since the last good check.
+    failure_alerted: bool,
     /// When the last low-balance alert went out.
     low_balance_at: Option<Instant>,
 }
 
 impl Alerts {
     pub fn new(network: &str, payer: Pubkey) -> Self {
-        Self { name: escape_html(network), payer, error: None, low_balance_at: None }
+        Self {
+            name: escape_html(network),
+            payer,
+            alerted_keys: HashMap::new(),
+            failing: None,
+            failure_alerted: false,
+            low_balance_at: None,
+        }
     }
 
-    /// A check failed with `message`: the alert, unless the same failure was
-    /// alerted less than [`ERROR_REPEAT`] ago.
+    /// A check failed with `message`: the alert, once failures have lasted
+    /// [`FAILURES_BEFORE_ALERT`] checks or [`FAILURE_GRACE`], unless the same
+    /// failure (by [`dedup_key`]) was alerted less than [`ERROR_REPEAT`] ago.
     pub fn failure(&mut self, message: &str, now: Instant) -> Option<String> {
-        let key = dedup_key(message);
-        if let Some((last, at)) = &self.error
-            && *last == key
-            && now.saturating_duration_since(*at) < ERROR_REPEAT
-        {
+        let (count, since) = self.failing.get_or_insert((0, now));
+        *count = count.saturating_add(1);
+        if *count < FAILURES_BEFORE_ALERT && now.saturating_duration_since(*since) < FAILURE_GRACE {
             return None;
         }
-        self.error = Some((key, now));
+        self.alerted_keys.retain(|_, at| now.saturating_duration_since(*at) < ERROR_REPEAT);
+        let key = dedup_key(message);
+        if self.alerted_keys.contains_key(&key) {
+            return None;
+        }
+        self.alerted_keys.insert(key, now);
+        self.failure_alerted = true;
         Some(format!("❌ <b>{}</b>: epoch stakes crank failed\n<pre>{}</pre>", self.name, escape_html(message)))
     }
 
-    /// A check succeeded: the recovery alert if a failure was alerted.
+    /// A check succeeded: the recovery alert if a failure alert went out.
+    /// Alerted keys are kept, so a flapping failure doesn't re-alert within
+    /// [`ERROR_REPEAT`].
     pub fn success(&mut self) -> Option<String> {
-        self.error.take()?;
+        self.failing = None;
+        if !std::mem::take(&mut self.failure_alerted) {
+            return None;
+        }
         Some(format!("✅ <b>{}</b>: epoch stakes crank recovered", self.name))
     }
 
@@ -235,23 +282,61 @@ mod tests {
     }
 
     #[test]
-    fn failure_alerts_on_first_sight_change_and_every_six_hours() {
+    fn failure_alerts_from_the_second_in_a_row_once_per_key_per_six_hours() {
         let (mut a, t) = (Alerts::new("mainnet", Pubkey::default()), Instant::now());
-        assert_eq!(a.failure("boom <x>", t).unwrap(), "❌ <b>mainnet</b>: epoch stakes crank failed\n<pre>boom &lt;x&gt;</pre>");
-        assert!(a.failure("boom <x>", t + Duration::from_secs(6 * 3600 - 1)).is_none());
-        assert!(a.failure("other", t + Duration::from_secs(1)).is_some());
-        assert!(a.failure("other", t + Duration::from_secs(1 + 6 * 3600)).is_some());
+        // One failure alone is a blip: retries run first.
+        assert!(a.failure("boom <x>", t).is_none());
+        assert_eq!(
+            a.failure("boom <x>", t + Duration::from_secs(1)).unwrap(),
+            "❌ <b>mainnet</b>: epoch stakes crank failed\n<pre>boom &lt;x&gt;</pre>"
+        );
+        assert!(a.failure("boom <x>", t + Duration::from_secs(6 * 3600)).is_none());
+        assert!(a.failure("other", t + Duration::from_secs(2)).is_some());
+        assert!(a.failure("boom <x>", t + Duration::from_secs(1 + 6 * 3600)).is_some());
         assert_eq!(a.success().unwrap(), "✅ <b>mainnet</b>: epoch stakes crank recovered");
         assert!(a.success().is_none());
     }
 
     #[test]
+    fn alternating_failures_do_not_realert() {
+        let (mut a, t) = (Alerts::new("devnet", Pubkey::default()), Instant::now());
+        let at = |s| t + Duration::from_secs(s);
+        assert!(a.failure("A", at(0)).is_none());
+        assert!(a.failure("A", at(1)).is_some());
+        assert!(a.failure("B", at(2)).is_some());
+        for i in 3..100 {
+            assert!(a.failure(if i % 2 == 0 { "A" } else { "B" }, at(i)).is_none(), "re-alerted at {i}");
+        }
+    }
+
+    #[test]
+    fn a_single_blip_neither_alerts_nor_recovers() {
+        let (mut a, t) = (Alerts::new("devnet", Pubkey::default()), Instant::now());
+        assert!(a.failure("timeout", t).is_none());
+        assert!(a.success().is_none());
+        // The count starts over after a success.
+        assert!(a.failure("timeout", t + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
     fn failure_dedup_ignores_volatile_numbers_and_addresses() {
         let (mut a, t) = (Alerts::new("devnet", Pubkey::default()), Instant::now());
-        let sig1 = Pubkey::new_unique().to_string();
-        let sig2 = Pubkey::new_unique().to_string();
-        assert!(a.failure(&format!("tx {sig1} expired at slot 100"), t).is_some());
-        assert!(a.failure(&format!("tx {sig2} expired at slot 205"), t).is_none());
+        let sig = || Pubkey::new_unique().to_string();
+        assert!(a.failure(&format!("tx {} expired at slot 100", sig()), t).is_none());
+        assert!(a.failure(&format!("tx {} expired at slot 205", sig()), t).is_some());
+        assert!(a.failure(&format!("tx {} expired at slot 309", sig()), t).is_none());
+    }
+
+    #[test]
+    fn redacts_the_rpc_url_and_any_other_url() {
+        let rpc = "https://rpc.example.com/?api-key=SECRET123";
+        let text = format!("error sending request for url ({rpc}): operation timed out");
+        assert_eq!(redact(&text, rpc), "error sending request for url (<rpc>): operation timed out");
+        // reqwest normalizes URLs (a trailing slash), and other URLs may appear.
+        let r = redact("url (https://rpc.example.com/v2/SECRET123/), then http://10.0.0.1:8899/x", "https://rpc.example.com/v2/SECRET123");
+        assert!(!r.contains("SECRET123") && !r.contains("10.0.0.1"), "{r}");
+        assert_eq!(r, "url (<rpc>), then <rpc>");
+        assert_eq!(redact("no urls here", rpc), "no urls here");
     }
 
     #[test]
