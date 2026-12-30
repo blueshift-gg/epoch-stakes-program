@@ -6,3 +6,4 @@
 //! and feeds them, and [`http`] serves `/health` and `/metrics`.
 
 pub mod config;
+pub mod schedule;
