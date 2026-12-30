@@ -54,6 +54,7 @@ PY
 sbpf build -i "$WORK/sigma/sigmabuffer.s" -d "$WORK/sigma" >/dev/null
 
 cargo build -q -p epoch-stakes-crank -p epoch-stakes-service
+cargo build -q -p epoch-stakes-sdk --example open_buffer
 (cd sdk/ts && npm run -s build)
 
 solana-test-validator --reset --quiet --ledger "$LEDGER" --slots-per-epoch 64 \
@@ -215,14 +216,22 @@ wait_until() {
 
 next_epoch
 E=$(epoch)
-echo "== service A: rolls epoch $E on its own"
-start_service a "$A_PORT" localnet "$PAYER" SIGMABUFFER="$SIGMABUFFER"
+echo "== service A: closes a leftover buffer at start, then rolls epoch $E on its own"
+# A buffer for the previous epoch, left open as by a crank that died midway.
+RPC_URL=$URL PAYER=$PAYER SIGMABUFFER=$SIGMABUFFER EPOCH=$((E - 1)) target/debug/examples/open_buffer >/dev/null
+if ! solana -u "$URL" account "$(solana create-address-with-seed --from "$PAYER_ADDRESS" "epoch-stakes-$((E - 1))" "$SIGMABUFFER")" >/dev/null 2>&1; then
+  echo "could not leave a buffer open for epoch $((E - 1))" >&2
+  exit 1
+fi
+start_service a "$A_PORT" localnet "$PAYER" SIGMABUFFER="$SIGMABUFFER" REQUIRE_SIGMABUFFER=true
 A=$LAST_SERVICE
 # Clock and current can move on while we poll (64-slot epochs): compare them
 # to each other, not to a value read earlier.
 wait_until 30 "A green at epoch $E" health_is "$A_PORT" 200 "d['epoch'] == d['current'] >= $E and d['balance_sol'] > 1"
 wait_until 30 "A's roll alert for epoch $E" grep -qF "rolled epoch stakes to epoch <b>$E</b>" "$TELEGRAM_LOG"
 grep -qF "cranking localnet as $PAYER_ADDRESS via sigmabuffer $SIGMABUFFER" "$WORK/service-a.log"
+grep -qF "closed the leftover buffer for epoch $((E - 1))" "$WORK/service-a.log"
+assert_buffer_closed $((E - 1))
 assert_buffer_closed "$E"
 
 echo "== service A: follows the boundary to epoch $((E + 1))"
@@ -230,6 +239,14 @@ wait_for_epoch $((E + 1))
 wait_until 30 "A green at epoch $((E + 1))" health_is "$A_PORT" 200 "d['epoch'] == d['current'] >= $((E + 1))"
 wait_until 30 "A's roll alert for epoch $((E + 1))" grep -qF "rolled epoch stakes to epoch <b>$((E + 1))</b>" "$TELEGRAM_LOG"
 assert_buffer_closed $((E + 1))
+
+echo "== a service told to require a sigmabuffer refuses to start without one"
+if env RPC_URL="$URL" CRANK_KEYPAIR="$PAYER" NETWORK=localnet REQUIRE_SIGMABUFFER=true SIGMABUFFER= PORT=$B_PORT \
+  target/debug/epoch-stakes-service >"$WORK/service-nosigma.log" 2>&1; then
+  echo "started without SIGMABUFFER" >&2
+  exit 1
+fi
+grep -qF "SIGMABUFFER is required" "$WORK/service-nosigma.log"
 
 echo "== service B: an unfunded payer turns /health red and alerts once"
 solana-keygen new --no-bip39-passphrase -s -o "$WORK/unfunded.json" >/dev/null
@@ -250,9 +267,21 @@ kill -STOP "$VALIDATOR"
 # client's 30 s timeout.
 wait_until 240 "A red with check failing" health_is "$A_PORT" 503 "d['reason'].startswith('check failing:')"
 [ "$(alerts "<b>localnet</b>: epoch stakes crank failed")" -gt "$failed_before" ] || { echo "no failure alert from A" >&2; exit 1; }
+# The RPC URL is redacted from /health, the alerts and the log.
+for where in "$(curl -s "http://127.0.0.1:$A_PORT/health")" "$(cat "$TELEGRAM_LOG")" "$(cat "$WORK/service-a.log")"; do
+  case "$where" in *"127.0.0.1:$RPC_PORT"*) echo "the RPC URL leaked: $where" >&2; exit 1 ;; esac
+done
+grep -qF "&lt;rpc&gt;" "$TELEGRAM_LOG"
 kill -CONT "$VALIDATOR"
 wait_until 90 "A green again" health_is "$A_PORT" 200 "d['epoch'] == d['current']"
 wait_until 30 "A's recovery alert" sh -c "[ \"\$(grep -cF '<b>localnet</b>: epoch stakes crank recovered' '$TELEGRAM_LOG')\" -gt $recovered_before ]"
 kill -0 "$A"
+
+echo "== service A: exits cleanly on SIGTERM"
+kill -TERM "$A"
+code=0
+wait "$A" || code=$?
+[ "$code" = 0 ] || { echo "A exited with $code on SIGTERM" >&2; exit 1; }
+grep -qF "SIGTERM: shutting down" "$WORK/service-a.log"
 echo "== service e2e passed"
 echo "== e2e passed"
