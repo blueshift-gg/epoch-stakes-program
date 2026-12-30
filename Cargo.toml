@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["program", "sdk/rust", "crank"]
-default-members = ["program", "sdk/rust", "crank"]
+members = ["program", "sdk/rust", "crank", "service"]
+default-members = ["program", "sdk/rust", "crank", "service"]
 
 [workspace.package]
 version = "0.1.0"
