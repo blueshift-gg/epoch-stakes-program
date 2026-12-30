@@ -114,8 +114,10 @@ pub struct StakeList {
 pub enum CrankOutcome {
     /// `current` already holds this epoch's set; nothing to do.
     UpToDate { epoch: u64 },
-    /// Published this epoch's set.
-    Updated { epoch: u64, entries: usize, signature: Signature },
+    /// Published this epoch's set: `list` is what the program accepted, so
+    /// callers can summarize it without reading the account back (a node may
+    /// not have seen the update yet).
+    Updated { list: StakeList, signature: Signature },
 }
 
 pub struct EpochStakesClient {
@@ -416,7 +418,7 @@ impl EpochStakesClient {
         let list = self.build_list().await?;
         self.ensure_capacity(list.entries.len()).await?;
         match self.publish(&list).await {
-            Ok(signature) => Ok(CrankOutcome::Updated { epoch: list.epoch, entries: list.entries.len(), signature }),
+            Ok(signature) => Ok(CrankOutcome::Updated { list, signature }),
             Err(e) if is_already_updated(&e) => Ok(CrankOutcome::UpToDate { epoch: list.epoch }),
             Err(e) => Err(e),
         }

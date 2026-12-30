@@ -11,11 +11,15 @@
 //! - [`client`] (feature `client`, on by default): an async RPC client that
 //!   quotes exact epoch stakes, builds the canonical list, publishes it via a
 //!   sigmabuffer (or a loader-v3 buffer), and cranks once per epoch.
+//! - [`cli`] (feature `client`): keypair and address parsing for command-line
+//!   tools.
 
 pub mod instructions;
 pub mod list;
 pub mod state;
 
+#[cfg(feature = "client")]
+pub mod cli;
 #[cfg(feature = "client")]
 pub mod client;
 
