@@ -63,6 +63,13 @@ They quote only vote accounts with live stake plus the stored sets, about 700 ad
 simulations on mainnet. If the stakes don't add up to the cluster total, they retry with every
 vote account RPC knows about (about 6,700).
 
+Every transaction the SDKs and cranks send (grow, buffer writes, update, close) is v1. A v1
+message carries its own compute unit and loaded-accounts data limits, with no defaults: left
+unset, they are zero. So each transaction is first simulated with the maximum budget, then sent
+with the units and loaded data it used plus a fifth more and a small margin. A priority fee is
+still set in micro-lamports per compute unit. v1 charges a flat total in lamports, so the fee is
+multiplied by the transaction's compute unit limit.
+
 ## Layout
 
 ```

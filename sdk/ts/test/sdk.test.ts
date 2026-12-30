@@ -2,6 +2,8 @@ import { type Address, getAddressDecoder } from '@solana/kit';
 import { describe, expect, it } from 'vitest';
 import {
   HEADER_LEN,
+  MAX_COMPUTE_UNITS,
+  MAX_LOADED_ACCOUNTS_DATA,
   Threshold,
   bitmapMeets,
   bitmapStake,
@@ -10,8 +12,10 @@ import {
   encodeAddresses,
   getEpochStakesDecoder,
   isCanonical,
+  priorityFeeLamports,
   sortCanonical,
   thresholdIndex,
+  transactionLimits,
 } from '../src/index.js';
 
 const addr = (byte: number) => getAddressDecoder().decode(new Uint8Array(32).fill(byte)) as Address;
@@ -80,5 +84,21 @@ describe('state', () => {
     expect(generated.stakes).toEqual([50n, 30n, 20n]);
     expect(generated.addresses).toEqual(entries.map((e) => e.address));
     expect(typeof decodeEpochStakes).toBe('function');
+  });
+});
+
+describe('v1 transaction limits', () => {
+  it('sizes from the simulation with headroom, capped at the maximums', () => {
+    expect(transactionLimits(10_000n, 100_000)).toEqual({ computeUnits: 13_000, loadedAccountsData: 152_768 });
+    expect(transactionLimits(1_400_000n, 64 * 1024 * 1024)).toEqual({
+      computeUnits: MAX_COMPUTE_UNITS,
+      loadedAccountsData: MAX_LOADED_ACCOUNTS_DATA,
+    });
+  });
+
+  it('converts micro-lamports per CU to a total, rounded up', () => {
+    expect(priorityFeeLamports(1_000_000n, 13_000)).toBe(13_000n);
+    expect(priorityFeeLamports(1n, 13_000)).toBe(1n);
+    expect(priorityFeeLamports(0n, 13_000)).toBe(0n);
   });
 });

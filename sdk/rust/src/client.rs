@@ -6,6 +6,11 @@
 //! cheapest writes), or else into a loader-v3 buffer, which works for anyone
 //! with nothing to deploy.
 //!
+//! Every transaction it sends is v1: simulated first with the maximum budget,
+//! then sent with a compute unit limit and loaded-accounts data limit sized
+//! from the simulation (v1 messages carry their limits, with no defaults to
+//! fall back on).
+//!
 //! Quotes go in 4 KiB v1 transactions by default ([`QUOTE_BATCH`] addresses
 //! each), falling back to 1232-byte v0 transactions ([`QUOTE_BATCH_LEGACY`])
 //! on clusters that don't accept v1 yet.
@@ -21,7 +26,7 @@
 use {
     crate::{
         CURRENT, ENTRY_LEN, HEADER_LEN, MAX_GROWTH, PREVIOUS,
-        instructions::{self, compute_budget, loader_v3, sigmabuffer},
+        instructions::{self, loader_v3, sigmabuffer},
         list::{self, Entry},
         state::EpochStakes,
     },
@@ -30,7 +35,7 @@ use {
     solana_commitment_config::CommitmentConfig,
     solana_instruction::Instruction,
     solana_keypair::Keypair,
-    solana_message::{Message, VersionedMessage, v1 as message_v1},
+    solana_message::{Hash, Message, VersionedMessage, v1 as message_v1},
     solana_pubkey::Pubkey,
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
     solana_rpc_client_api::{
@@ -39,7 +44,7 @@ use {
     },
     solana_signature::Signature,
     solana_signer::Signer,
-    solana_transaction::{Transaction, versioned::VersionedTransaction},
+    solana_transaction::versioned::VersionedTransaction,
     std::{collections::BTreeSet, sync::Arc},
 };
 
@@ -55,6 +60,10 @@ pub const WRITE_BATCH: usize = 30;
 const QUOTE_COMPUTE_UNITS: u32 = 50_000;
 /// Program + program data (~21 KB today), with room to grow.
 const QUOTE_LOADED_ACCOUNTS_DATA: u32 = 128 * 1024;
+/// The most compute units a transaction may request.
+const MAX_COMPUTE_UNITS: u32 = 1_400_000;
+/// The most account data a transaction may load.
+const MAX_LOADED_ACCOUNTS_DATA: u32 = 64 * 1024 * 1024;
 /// Extra entries of capacity to grow by, so small set growth doesn't need a
 /// `grow` every epoch.
 pub const CAPACITY_SLACK: usize = 64;
@@ -67,6 +76,12 @@ pub enum Error {
     Rpc(#[from] Box<ClientError>),
     #[error("quote simulation failed: {0}")]
     Quote(String),
+    /// A transaction failed the simulation that sizes it, so it was not sent.
+    /// Program errors land here.
+    #[error("transaction simulation failed: {err}; logs: {logs:?}")]
+    Simulation { err: String, logs: Vec<String> },
+    #[error("could not build the transaction: {0}")]
+    Transaction(String),
     #[error("epoch changed from {0} to {1} while building the list; retry")]
     EpochChanged(u64, u64),
     #[error(
@@ -107,7 +122,8 @@ pub struct EpochStakesClient {
     rpc: RpcClient,
     payer: Arc<Keypair>,
     /// Optional priority fee in micro-lamports per CU, applied to every
-    /// transaction.
+    /// transaction. v1 transactions pay a total in lamports instead: this
+    /// times each transaction's compute unit limit.
     pub priority_fee: Option<u64>,
     /// Max transactions in flight when quoting or writing the buffer.
     pub concurrency: usize,
@@ -332,7 +348,7 @@ impl EpochStakesClient {
         let result = async {
             self.write_chunks(&bytes, |offset, chunk| sigmabuffer::write(program, buffer, self.payer(), offset, chunk))
                 .await?;
-            self.send_update(list, buffer, 0).await
+            self.send_update(buffer, 0).await
         }
         .await;
 
@@ -361,7 +377,7 @@ impl EpochStakesClient {
         let result = async {
             self.write_chunks(&bytes, |offset, chunk| loader_v3::write(buffer.pubkey(), self.payer(), offset, chunk))
                 .await?;
-            self.send_update(list, buffer.pubkey(), loader_v3::BUFFER_METADATA_LEN as u32).await
+            self.send_update(buffer.pubkey(), loader_v3::BUFFER_METADATA_LEN as u32).await
         }
         .await;
 
@@ -383,15 +399,8 @@ impl EpochStakesClient {
         Ok(())
     }
 
-    async fn send_update(&self, list: &StakeList, buffer: Pubkey, offset: u32) -> Result<Signature> {
-        self.send(
-            vec![
-                compute_budget::set_compute_unit_limit(compute_budget::update_compute_units(list.entries.len())),
-                instructions::update(buffer, offset),
-            ],
-            &[],
-        )
-        .await
+    async fn send_update(&self, buffer: Pubkey, offset: u32) -> Result<Signature> {
+        self.send(vec![instructions::update(buffer, offset)], &[]).await
     }
 
     /// Bring `current` up to date with the clock epoch, if it isn't already.
@@ -408,38 +417,113 @@ impl EpochStakesClient {
         self.ensure_capacity(list.entries.len()).await?;
         match self.publish(&list).await {
             Ok(signature) => Ok(CrankOutcome::Updated { epoch: list.epoch, entries: list.entries.len(), signature }),
-            Err(Error::Rpc(e)) if is_already_updated(&e) => Ok(CrankOutcome::UpToDate { epoch: list.epoch }),
+            Err(e) if is_already_updated(&e) => Ok(CrankOutcome::UpToDate { epoch: list.epoch }),
             Err(e) => Err(e),
         }
     }
 
-    async fn send(&self, mut ixs: Vec<Instruction>, extra_signers: &[&Keypair]) -> Result<Signature> {
-        if let Some(price) = self.priority_fee {
-            ixs.insert(0, compute_budget::set_compute_unit_price(price));
-        }
+    /// Send `ixs` in a v1 transaction signed by the payer and
+    /// `extra_signers`, and confirm it. Transport and expiry failures are
+    /// retried; program errors fail the sizing simulation and come back as
+    /// [`Error::Simulation`].
+    async fn send(&self, ixs: Vec<Instruction>, extra_signers: &[&Keypair]) -> Result<Signature> {
         let mut signers: Vec<&Keypair> = vec![&self.payer];
         signers.extend_from_slice(extra_signers);
         let mut attempt = 0;
         loop {
-            let blockhash = self.rpc.get_latest_blockhash().await?;
-            let tx = Transaction::new_signed_with_payer(&ixs, Some(&self.payer()), &signers, blockhash);
-            match self.rpc.send_and_confirm_transaction(&tx).await {
+            match self.try_send(&ixs, &signers).await {
                 Ok(signature) => return Ok(signature),
-                // Program errors are deterministic; only retry transport /
-                // expiry failures.
-                Err(e) if e.get_transaction_error().is_none() && attempt < 3 => attempt += 1,
-                Err(e) => return Err(e.into()),
+                Err(Error::Rpc(e)) if e.get_transaction_error().is_none() && attempt < 3 => attempt += 1,
+                Err(e) => return Err(e),
             }
         }
     }
+
+    async fn try_send(&self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<Signature> {
+        let blockhash = self.rpc.get_latest_blockhash().await?;
+        let (units, loaded) = self.size_transaction(ixs, blockhash).await?;
+        let message = self.v1_message(ixs, blockhash, units, loaded)?;
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), signers)
+            .map_err(|e| Error::Transaction(e.to_string()))?;
+        Ok(self.rpc.send_and_confirm_transaction(&tx).await?)
+    }
+
+    /// Simulate `ixs` with the maximum budget, and return the compute unit and
+    /// loaded-accounts data limits to send them with.
+    async fn size_transaction(&self, ixs: &[Instruction], blockhash: Hash) -> Result<(u32, u32)> {
+        let message = self.v1_message(ixs, blockhash, MAX_COMPUTE_UNITS, MAX_LOADED_ACCOUNTS_DATA)?;
+        let signatures = vec![Signature::default(); message.header.num_required_signatures as usize];
+        let tx = VersionedTransaction { signatures, message: VersionedMessage::V1(message) };
+        let config = RpcSimulateTransactionConfig {
+            sig_verify: false,
+            commitment: Some(CommitmentConfig::confirmed()),
+            ..Default::default()
+        };
+        let result = self.rpc.simulate_transaction_with_config(&tx, config).await?.value;
+        if let Some(err) = result.err {
+            return Err(Error::Simulation { err: format!("{err:?}"), logs: result.logs.unwrap_or_default() });
+        }
+        let missing = |what: &str| Error::Transaction(format!("simulation reported no {what}"));
+        let units = result.units_consumed.ok_or_else(|| missing("compute units"))?;
+        let loaded = result.loaded_accounts_data_size.ok_or_else(|| missing("loaded accounts data size"))?;
+        Ok(transaction_limits(units, loaded))
+    }
+
+    fn v1_message(&self, ixs: &[Instruction], blockhash: Hash, units: u32, loaded: u32) -> Result<message_v1::Message> {
+        let mut config = message_v1::TransactionConfig::empty()
+            .with_compute_unit_limit(units)
+            .with_loaded_accounts_data_size_limit(loaded);
+        if let Some(price) = self.priority_fee {
+            config = config.with_priority_fee(priority_fee_lamports(price, units));
+        }
+        message_v1::Message::try_compile_with_config(&self.payer(), ixs, blockhash, config)
+            .map_err(|e| Error::Transaction(e.to_string()))
+    }
 }
 
-fn is_already_updated(e: &ClientError) -> bool {
+/// Limits for a transaction that used `units` compute units and loaded
+/// `loaded` bytes of account data in simulation: a fifth more plus a fixed
+/// margin, capped at the maximums.
+pub fn transaction_limits(units: u64, loaded: u32) -> (u32, u32) {
+    let units = (units + units / 5 + 1_000).min(MAX_COMPUTE_UNITS as u64) as u32;
+    let loaded = loaded.saturating_add(loaded / 5).saturating_add(32 * 1024).min(MAX_LOADED_ACCOUNTS_DATA);
+    (units, loaded)
+}
+
+/// The v1 priority fee, a total in lamports, for `micro_lamports_per_cu` at a
+/// limit of `units` compute units, rounded up.
+pub fn priority_fee_lamports(micro_lamports_per_cu: u64, units: u32) -> u64 {
+    (micro_lamports_per_cu as u128 * units as u128).div_ceil(1_000_000).min(u64::MAX as u128) as u64
+}
+
+fn is_already_updated(e: &Error) -> bool {
     use solana_rpc_client_api::client_error::ErrorKind;
     let code = crate::ProgramError::AlreadyUpdated as u32;
-    let text = match e.kind() {
-        ErrorKind::TransactionError(t) => format!("{t:?}"),
-        other => format!("{other:?}"),
+    let text = match e {
+        Error::Simulation { err, .. } => err.clone(),
+        Error::Rpc(e) => match e.kind() {
+            ErrorKind::TransactionError(t) => format!("{t:?}"),
+            other => format!("{other:?}"),
+        },
+        _ => return false,
     };
     text.contains(&format!("Custom({code})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transaction_limits_add_headroom_up_to_the_maximums() {
+        assert_eq!(transaction_limits(10_000, 100_000), (13_000, 152_768));
+        assert_eq!(transaction_limits(1_400_000, MAX_LOADED_ACCOUNTS_DATA), (MAX_COMPUTE_UNITS, MAX_LOADED_ACCOUNTS_DATA));
+    }
+
+    #[test]
+    fn priority_fee_is_a_total_rounded_up() {
+        assert_eq!(priority_fee_lamports(1_000_000, 13_000), 13_000);
+        assert_eq!(priority_fee_lamports(1, 13_000), 1);
+        assert_eq!(priority_fee_lamports(0, 13_000), 0);
+    }
 }

@@ -26,7 +26,6 @@
     "crank": "tsx src/bin/crank.ts"
   },
   "dependencies": {
-    "@solana-program/compute-budget": "^0.20.0",
     "@solana-program/loader-v3": "^0.8.0",
     "@solana-program/system": "^0.16.0",
     "@solana/kit": "^8.7.0"

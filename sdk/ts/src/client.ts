@@ -6,6 +6,11 @@
  * (no buffer keypair, no header, cheapest writes), or else into a loader-v3
  * buffer, which works for anyone with nothing to deploy.
  *
+ * Every transaction it sends is v1: simulated first with the maximum budget,
+ * then sent with a compute unit limit and loaded-accounts data limit sized
+ * from the simulation (v1 messages carry their limits, with no defaults to
+ * fall back on).
+ *
  * Quotes go in 4 KiB v1 transactions by default (`QUOTE_BATCH` addresses
  * each), falling back to 1232-byte v0 transactions on clusters without v1.
  *
@@ -34,6 +39,7 @@ import {
   getBase64EncodedWireTransaction,
   getBase64Encoder,
   getSignatureFromTransaction,
+  getSolanaErrorFromTransactionError,
   isSolanaError,
   pipe,
   sendAndConfirmTransactionFactory,
@@ -42,10 +48,10 @@ import {
   setTransactionMessageComputeUnitLimit,
   setTransactionMessageLifetimeUsingBlockhash,
   setTransactionMessageLoadedAccountsDataSizeLimit,
+  setTransactionMessagePriorityFeeLamports,
   signTransactionMessageWithSigners,
   SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
 } from '@solana/kit';
-import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from '@solana-program/compute-budget';
 import {
   LOADER_V3_PROGRAM_ADDRESS,
   getCloseInstruction,
@@ -64,7 +70,6 @@ import {
   QUOTE_BATCH,
   QUOTE_BATCH_LEGACY,
   WRITE_BATCH,
-  updateComputeUnits,
 } from './constants.js';
 import {
   EPOCH_STAKES_PROGRAM_ERROR__ALREADY_UPDATED,
@@ -81,6 +86,44 @@ import { type StakeSet, decodeStakeSet } from './state.js';
 const QUOTE_COMPUTE_UNITS = 50_000;
 /** Loaded account data limit for v1 quote transactions: program + program data (~21 KB), with room to grow. */
 const QUOTE_LOADED_ACCOUNTS_DATA = 128 * 1024;
+/** The most compute units a transaction may request. */
+export const MAX_COMPUTE_UNITS = 1_400_000;
+/** The most account data a transaction may load. */
+export const MAX_LOADED_ACCOUNTS_DATA = 64 * 1024 * 1024;
+
+type BlockhashLifetime = Parameters<typeof setTransactionMessageLifetimeUsingBlockhash>[0];
+
+/** A v1 transaction's compute unit and loaded-accounts data limits. */
+export type TransactionLimits = { computeUnits: number; loadedAccountsData: number };
+
+/**
+ * Limits for a transaction that used `unitsConsumed` compute units and loaded
+ * `loadedAccountsData` bytes of account data in simulation: a fifth more plus
+ * a fixed margin, capped at the maximums.
+ */
+export function transactionLimits(unitsConsumed: bigint | number, loadedAccountsData: number): TransactionLimits {
+  const units = Number(unitsConsumed);
+  return {
+    computeUnits: Math.min(units + Math.floor(units / 5) + 1_000, MAX_COMPUTE_UNITS),
+    loadedAccountsData: Math.min(loadedAccountsData + Math.floor(loadedAccountsData / 5) + 32 * 1024, MAX_LOADED_ACCOUNTS_DATA),
+  };
+}
+
+/** The v1 priority fee, a total in lamports, for `microLamportsPerCu` at a limit of `computeUnits`, rounded up. */
+export function priorityFeeLamports(microLamportsPerCu: bigint, computeUnits: number): bigint {
+  return (microLamportsPerCu * BigInt(computeUnits) + 999_999n) / 1_000_000n;
+}
+
+/** A transaction failed the simulation that sizes it, so it was not sent. `cause` is kit's error for it. */
+export class TransactionSimulationError extends Error {
+  constructor(
+    readonly transactionError: unknown,
+    readonly logs: readonly string[],
+  ) {
+    const cause = getSolanaErrorFromTransactionError(transactionError as Parameters<typeof getSolanaErrorFromTransactionError>[0]);
+    super(`transaction simulation failed: ${cause.message}; logs: ${logs.join('\n')}`, { cause });
+  }
+}
 
 export type StakeList = { epoch: bigint; totalStake: bigint; entries: Entry[] };
 
@@ -105,7 +148,11 @@ export type EpochStakesClientConfig = {
   rpcSubscriptions: RpcSubscriptions<SolanaRpcSubscriptionsApi>;
   /** Fee payer and buffer authority. */
   payer: TransactionSigner;
-  /** Optional priority fee in micro-lamports per CU, applied to every transaction. */
+  /**
+   * Optional priority fee in micro-lamports per CU, applied to every
+   * transaction. v1 transactions pay a total in lamports instead: this times
+   * each transaction's compute unit limit.
+   */
   priorityFee?: bigint;
   /** Max transactions in flight when quoting or writing the buffer. Default 16. */
   concurrency?: number;
@@ -195,7 +242,7 @@ export class EpochStakesClient {
 
   private async simulateQuote(
     addresses: Address[],
-    blockhash: Parameters<typeof setTransactionMessageLifetimeUsingBlockhash>[0],
+    blockhash: BlockhashLifetime,
     version: 0 | 1 = 0,
   ): Promise<bigint[]> {
     // Unsigned: simulation skips signature checks and replaces the blockhash.
@@ -331,7 +378,7 @@ export class EpochStakesClient {
     return this.withBuffer(
       async () => {
         await this.writeChunks(bytes, write);
-        return this.sendUpdate(list, buffer, 0);
+        return this.sendUpdate(buffer, 0);
       },
       close,
     );
@@ -356,7 +403,7 @@ export class EpochStakesClient {
     return this.withBuffer(
       async () => {
         await this.writeChunks(bytes, write);
-        return this.sendUpdate(list, buffer.address, BUFFER_METADATA_LEN);
+        return this.sendUpdate(buffer.address, BUFFER_METADATA_LEN);
       },
       () =>
         this.send([
@@ -386,11 +433,8 @@ export class EpochStakesClient {
     await mapPool(offsets, this.concurrency, (o) => this.send([write(o, bytes.subarray(o, o + 32 * WRITE_BATCH))]));
   }
 
-  private sendUpdate(list: StakeList, buffer: Address, offset: number): Promise<Signature> {
-    return this.send([
-      getSetComputeUnitLimitInstruction({ units: updateComputeUnits(list.entries.length) }),
-      getUpdateInstruction({ addressList: buffer, offset }),
-    ]);
+  private sendUpdate(buffer: Address, offset: number): Promise<Signature> {
+    return this.send([getUpdateInstruction({ addressList: buffer, offset })]);
   }
 
   /**
@@ -412,18 +456,18 @@ export class EpochStakesClient {
     }
   }
 
+  /**
+   * Send `instructions` in a v1 transaction signed by the payer (and any
+   * signers in their accounts), and confirm it. Transport and expiry failures
+   * are retried; program errors fail the sizing simulation and throw a
+   * `TransactionSimulationError`.
+   */
   private async send(instructions: Instruction[]): Promise<Signature> {
-    const ixs = this.priorityFee ? [getSetComputeUnitPriceInstruction({ microLamports: this.priorityFee }), ...instructions] : instructions;
     for (let attempt = 0; ; attempt++) {
       try {
         const { value: blockhash } = await this.rpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
-        const message = pipe(
-          createTransactionMessage({ version: 0 }),
-          (m) => setTransactionMessageFeePayerSigner(this.payer, m),
-          (m) => setTransactionMessageLifetimeUsingBlockhash(blockhash, m),
-          (m) => appendTransactionMessageInstructions(ixs, m),
-        );
-        const tx = await signTransactionMessageWithSigners(message);
+        const limits = await this.sizeTransaction(instructions, blockhash);
+        const tx = await signTransactionMessageWithSigners(this.message(instructions, blockhash, limits));
         await this.sendAndConfirm(tx as Parameters<typeof this.sendAndConfirm>[0], { commitment: 'confirmed' });
         return getSignatureFromTransaction(tx);
       } catch (e) {
@@ -431,6 +475,33 @@ export class EpochStakesClient {
         if (attempt >= 3 || hasInstructionError(e)) throw e;
       }
     }
+  }
+
+  /** Simulate `instructions` with the maximum budget, and size the limits to send them with. */
+  private async sizeTransaction(instructions: Instruction[], blockhash: BlockhashLifetime): Promise<TransactionLimits> {
+    const max = { computeUnits: MAX_COMPUTE_UNITS, loadedAccountsData: MAX_LOADED_ACCOUNTS_DATA };
+    const wire = getBase64EncodedWireTransaction(compileTransaction(this.message(instructions, blockhash, max)));
+    const { value } = await this.rpc
+      .simulateTransaction(wire, { encoding: 'base64', sigVerify: false, commitment: 'confirmed' })
+      .send();
+    if (value.err) throw new TransactionSimulationError(value.err, value.logs ?? []);
+    if (value.unitsConsumed === undefined || value.loadedAccountsDataSize === undefined) {
+      throw new Error('simulation reported no compute units or loaded accounts data size');
+    }
+    return transactionLimits(value.unitsConsumed, value.loadedAccountsDataSize);
+  }
+
+  private message(instructions: Instruction[], blockhash: BlockhashLifetime, limits: TransactionLimits) {
+    return pipe(
+      createTransactionMessage({ version: 1 }),
+      (m) => setTransactionMessageFeePayerSigner(this.payer, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash(blockhash, m),
+      (m) => appendTransactionMessageInstructions(instructions, m),
+      (m) => setTransactionMessageComputeUnitLimit(limits.computeUnits, m),
+      (m) => setTransactionMessageLoadedAccountsDataSizeLimit(limits.loadedAccountsData, m),
+      (m) =>
+        this.priorityFee ? setTransactionMessagePriorityFeeLamports(priorityFeeLamports(this.priorityFee, limits.computeUnits), m) : m,
+    );
   }
 }
 
