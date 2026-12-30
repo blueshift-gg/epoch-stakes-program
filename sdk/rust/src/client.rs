@@ -116,8 +116,26 @@ pub enum CrankOutcome {
     UpToDate { epoch: u64 },
     /// Published this epoch's set: `list` is what the program accepted, so
     /// callers can summarize it without reading the account back (a node may
-    /// not have seen the update yet).
-    Updated { list: StakeList, signature: Signature },
+    /// not have seen the update yet). `buffer_left_open` is why the buffer
+    /// could not be closed afterwards, if it couldn't (its rent is stranded
+    /// until a later close).
+    Updated { list: StakeList, signature: Signature, buffer_left_open: Option<String> },
+}
+
+/// What [`EpochStakesClient::publish`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    /// The `update` transaction.
+    pub signature: Signature,
+    /// Why closing the buffer failed after the update landed, if it did.
+    pub buffer_left_open: Option<String>,
+}
+
+/// The outcome of a publish from its `update` and buffer `close` results: an
+/// update that landed is reported even if only the close failed.
+fn finish_publish(updated: Result<Signature>, closed: Result<Signature>) -> Result<Published> {
+    let signature = updated?;
+    Ok(Published { signature, buffer_left_open: closed.err().map(|e| e.to_string()) })
 }
 
 pub struct EpochStakesClient {
@@ -320,7 +338,7 @@ impl EpochStakesClient {
 
     /// Publish `list`: write it to a buffer, `update` from it, then close the
     /// buffer (also on failure) to reclaim its rent.
-    pub async fn publish(&self, list: &StakeList) -> Result<Signature> {
+    pub async fn publish(&self, list: &StakeList) -> Result<Published> {
         match self.sigmabuffer {
             Some(program) => self.publish_via_sigmabuffer(list, program).await,
             None => self.publish_via_loader_buffer(list).await,
@@ -333,7 +351,19 @@ impl EpochStakesClient {
         format!("epoch-stakes-{epoch}")
     }
 
-    async fn publish_via_sigmabuffer(&self, list: &StakeList, program: Pubkey) -> Result<Signature> {
+    /// Close the sigmabuffer buffer for `epoch` if one was left open (a run
+    /// that died midway, or a close that failed), refunding its rent. `None`
+    /// if there is none, or no sigmabuffer is configured.
+    pub async fn close_leftover_sigmabuffer(&self, epoch: u64) -> Result<Option<Signature>> {
+        let Some(program) = self.sigmabuffer else { return Ok(None) };
+        let buffer = sigmabuffer::buffer_address(&self.payer(), &Self::sigmabuffer_seed(epoch), &program);
+        if self.rpc.get_account_with_commitment(&buffer, self.rpc.commitment()).await?.value.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.send(vec![sigmabuffer::close(program, buffer, self.payer())], &[]).await?))
+    }
+
+    async fn publish_via_sigmabuffer(&self, list: &StakeList, program: Pubkey) -> Result<Published> {
         let bytes = list::encode_addresses(&list.entries);
         let seed = Self::sigmabuffer_seed(list.epoch);
         let buffer = sigmabuffer::buffer_address(&self.payer(), &seed, &program);
@@ -355,12 +385,10 @@ impl EpochStakesClient {
         .await;
 
         let closed = close().await;
-        let signature = result?;
-        closed?;
-        Ok(signature)
+        finish_publish(result, closed)
     }
 
-    async fn publish_via_loader_buffer(&self, list: &StakeList) -> Result<Signature> {
+    async fn publish_via_loader_buffer(&self, list: &StakeList) -> Result<Published> {
         let bytes = list::encode_addresses(&list.entries);
         let buffer = Keypair::new();
         let lamports = self
@@ -386,9 +414,7 @@ impl EpochStakesClient {
         let closed = self
             .send(vec![loader_v3::close(buffer.pubkey(), self.payer(), self.payer())], &[])
             .await;
-        let signature = result?;
-        closed?;
-        Ok(signature)
+        finish_publish(result, closed)
     }
 
     /// Send one write per [`WRITE_BATCH`] addresses, in parallel.
@@ -418,7 +444,9 @@ impl EpochStakesClient {
         let list = self.build_list().await?;
         self.ensure_capacity(list.entries.len()).await?;
         match self.publish(&list).await {
-            Ok(signature) => Ok(CrankOutcome::Updated { list, signature }),
+            Ok(Published { signature, buffer_left_open }) => {
+                Ok(CrankOutcome::Updated { list, signature, buffer_left_open })
+            }
             Err(e) if is_already_updated(&e) => Ok(CrankOutcome::UpToDate { epoch: list.epoch }),
             Err(e) => Err(e),
         }
@@ -520,6 +548,17 @@ mod tests {
     fn transaction_limits_add_headroom_up_to_the_maximums() {
         assert_eq!(transaction_limits(10_000, 100_000), (13_000, 152_768));
         assert_eq!(transaction_limits(1_400_000, MAX_LOADED_ACCOUNTS_DATA), (MAX_COMPUTE_UNITS, MAX_LOADED_ACCOUNTS_DATA));
+    }
+
+    #[test]
+    fn a_failed_close_after_update_still_reports_the_update() {
+        let sig = Signature::from([1u8; 64]);
+        let p = finish_publish(Ok(sig), Err(Error::Transaction("close failed".into()))).unwrap();
+        assert_eq!(p.signature, sig);
+        assert!(p.buffer_left_open.unwrap().contains("close failed"));
+        assert_eq!(finish_publish(Ok(sig), Ok(sig)).unwrap().buffer_left_open, None);
+        assert!(matches!(finish_publish(Err(Error::Empty), Ok(sig)), Err(Error::Empty)));
+        assert!(matches!(finish_publish(Err(Error::Empty), Err(Error::Transaction("x".into()))), Err(Error::Empty)));
     }
 
     #[test]

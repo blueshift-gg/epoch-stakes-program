@@ -74,8 +74,11 @@ async fn run_once(client: &EpochStakesClient) -> bool {
             println!("up to date: epoch {epoch}");
             true
         }
-        Ok(CrankOutcome::Updated { list, signature }) => {
+        Ok(CrankOutcome::Updated { list, signature, buffer_left_open }) => {
             println!("updated: epoch {}, {} vote accounts, signature {signature}", list.epoch, list.entries.len());
+            if let Some(e) = buffer_left_open {
+                eprintln!("warning: the buffer was left open (rerun to close it): {e}");
+            }
             true
         }
         Err(e) => {
