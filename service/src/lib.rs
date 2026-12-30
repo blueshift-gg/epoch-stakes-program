@@ -8,3 +8,4 @@
 pub mod config;
 pub mod schedule;
 pub mod health;
+pub mod alerts;
