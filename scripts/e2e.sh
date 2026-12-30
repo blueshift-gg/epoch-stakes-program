@@ -266,7 +266,10 @@ kill -STOP "$VALIDATOR"
 # Red once the last success is 3 minutes old; each check waits out the RPC
 # client's 30 s timeout.
 wait_until 240 "A red with check failing" health_is "$A_PORT" 503 "d['reason'].startswith('check failing:')"
-[ "$(alerts "<b>localnet</b>: epoch stakes crank failed")" -gt "$failed_before" ] || { echo "no failure alert from A" >&2; exit 1; }
+# The alert waits for a second failed check, and each frozen check waits out
+# the RPC client's timeouts.
+a_failure_alerted() { [ "$(alerts "<b>localnet</b>: epoch stakes crank failed")" -gt "$failed_before" ]; }
+wait_until 150 "A's failure alert" a_failure_alerted
 # The RPC URL is redacted from /health, the alerts and the log.
 for where in "$(curl -s "http://127.0.0.1:$A_PORT/health")" "$(cat "$TELEGRAM_LOG")" "$(cat "$WORK/service-a.log")"; do
   case "$where" in *"127.0.0.1:$RPC_PORT"*) echo "the RPC URL leaked: $where" >&2; exit 1 ;; esac
