@@ -12,3 +12,4 @@ pub mod alerts;
 pub mod http;
 pub mod metrics;
 pub mod telegram;
+pub mod run;
