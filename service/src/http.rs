@@ -52,7 +52,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
 mod tests {
     use {
         super::*,
-        crate::schedule::Observation,
+        crate::schedule::{Observation, SLOT_DURATION},
         axum::{body::Body, http::Request},
         http_body_util::BodyExt,
         std::time::Instant,
@@ -72,7 +72,7 @@ mod tests {
         let (code, body) = get(router(shared.clone()), "/health").await;
         assert_eq!((code, body["reason"].as_str()), (503, Some("no check has completed yet")));
         shared.status.lock().unwrap().record_success(
-            Observation { epoch: 3, current: Some(3), balance: 2, slot_index: 0, slots_in_epoch: 10 },
+            Observation { epoch: 3, current: Some(3), balance: 2, slot_index: 0, slots_in_epoch: 10, slot_duration: SLOT_DURATION },
             Instant::now(),
         );
         let (code, body) = get(router(shared), "/health").await;

@@ -20,6 +20,13 @@ pub fn render(network: &str, status: &Status) -> String {
         }
         gauge(&mut out, "epoch_stakes_lag_epochs", "Epochs the current set is behind the clock.", &network, o.lag());
         gauge(&mut out, "epoch_stakes_payer_balance_lamports", "Crank payer balance in lamports.", &network, o.balance);
+        gauge(
+            &mut out,
+            "epoch_stakes_slot_duration_seconds",
+            "Measured slot duration used for epoch timing.",
+            &network,
+            o.slot_duration.as_secs_f64(),
+        );
     }
     if let Some(d) = status.crank_duration {
         gauge(&mut out, "epoch_stakes_crank_duration_seconds", "How long the last crank took.", &network, d.as_secs_f64());
@@ -36,13 +43,17 @@ pub fn render(network: &str, status: &Status) -> String {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::schedule::Observation, std::time::{Duration, Instant}};
+    use {
+        super::*,
+        crate::schedule::{Observation, SLOT_DURATION},
+        std::time::{Duration, Instant},
+    };
 
     #[test]
     fn renders_known_gauges_with_the_network_label() {
         let mut s = Status::default();
         assert!(!render("devnet", &s).contains("epoch_stakes_clock_epoch"));
-        s.record_success(Observation { epoch: 10, current: Some(9), balance: 7, slot_index: 1, slots_in_epoch: 2 }, Instant::now());
+        s.record_success(Observation { epoch: 10, current: Some(9), balance: 7, slot_index: 1, slots_in_epoch: 2, slot_duration: SLOT_DURATION }, Instant::now());
         s.crank_duration = Some(Duration::from_millis(1500));
         let m = render("devnet", &s);
         for line in [
@@ -52,6 +63,7 @@ mod tests {
             "epoch_stakes_payer_balance_lamports{network=\"devnet\"} 7",
             "epoch_stakes_crank_duration_seconds{network=\"devnet\"} 1.5",
             "epoch_stakes_check_failures_consecutive{network=\"devnet\"} 0",
+            "epoch_stakes_slot_duration_seconds{network=\"devnet\"} 0.4",
         ] {
             assert!(m.lines().any(|l| l == line), "missing {line} in\n{m}");
         }

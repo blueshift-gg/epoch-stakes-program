@@ -2,8 +2,13 @@
 
 use std::time::Duration;
 
-/// Estimated slot duration, to turn slots into wall time.
+/// Slot duration to assume until the cluster's own is measured (from
+/// `getRecentPerformanceSamples`). Networks differ: edgenet's slots are about
+/// 190 ms.
 pub const SLOT_DURATION: Duration = Duration::from_millis(400);
+/// Bounds on a measured slot duration, against nonsense samples.
+pub const MIN_SLOT_DURATION: Duration = Duration::from_millis(20);
+pub const MAX_SLOT_DURATION: Duration = Duration::from_secs(2);
 /// Sleep between checks far from an epoch boundary.
 pub const NORMAL_INTERVAL: Duration = Duration::from_secs(60);
 /// Sleep between checks near a boundary, or while `current` is behind.
@@ -27,10 +32,23 @@ pub struct Observation {
     pub slot_index: u64,
     /// Slots in the epoch, from `getEpochInfo`.
     pub slots_in_epoch: u64,
+    /// The cluster's measured slot duration ([`SLOT_DURATION`] if unknown),
+    /// to turn slots into wall time.
+    pub slot_duration: Duration,
 }
 
-fn slots(n: u64) -> Duration {
-    SLOT_DURATION.saturating_mul(n.min(u32::MAX as u64) as u32)
+/// Average slot duration over performance samples of `(slots, seconds)`,
+/// clamped to sane bounds; `None` if the samples hold no usable data.
+pub fn slot_duration_from_samples(samples: impl IntoIterator<Item = (u64, u16)>) -> Option<Duration> {
+    let (slots, secs) = samples
+        .into_iter()
+        .filter(|&(slots, secs)| slots > 0 && secs > 0)
+        .fold((0u64, 0u64), |(n, t), (slots, secs)| (n.saturating_add(slots), t + secs as u64));
+    if slots == 0 {
+        return None;
+    }
+    let duration = Duration::from_secs(secs) / slots.min(u32::MAX as u64) as u32;
+    Some(duration.clamp(MIN_SLOT_DURATION, MAX_SLOT_DURATION))
 }
 
 impl Observation {
@@ -47,12 +65,16 @@ impl Observation {
 
     /// Estimated time since the epoch began.
     pub fn since_epoch_start(&self) -> Duration {
-        slots(self.slot_index)
+        self.slots(self.slot_index)
     }
 
     /// Estimated time until the next epoch begins.
     pub fn until_boundary(&self) -> Duration {
-        slots(self.slots_in_epoch.saturating_sub(self.slot_index))
+        self.slots(self.slots_in_epoch.saturating_sub(self.slot_index))
+    }
+
+    fn slots(&self, n: u64) -> Duration {
+        self.slot_duration.saturating_mul(n.min(u32::MAX as u64) as u32)
     }
 }
 
@@ -79,7 +101,7 @@ mod tests {
     use super::*;
 
     fn obs(current: Option<u64>, slot_index: u64) -> Observation {
-        Observation { epoch: 10, current, balance: 1, slot_index, slots_in_epoch: 432_000 }
+        Observation { epoch: 10, current, balance: 1, slot_index, slots_in_epoch: 432_000, slot_duration: SLOT_DURATION }
     }
 
     #[test]
@@ -125,5 +147,40 @@ mod tests {
         assert_eq!(o.lag(), 10);
         assert!(!o.holds_epoch());
         assert_eq!(Observation { slot_index: 500_000, ..o }.until_boundary(), Duration::ZERO);
+    }
+
+    /// Edgenet: 9,000-slot epochs of about 190 ms (about 28 minutes).
+    fn edgenet(slot_index: u64) -> Observation {
+        Observation {
+            epoch: 337,
+            current: Some(337),
+            balance: 1,
+            slot_index,
+            slots_in_epoch: 9_000,
+            slot_duration: Duration::from_millis(190),
+        }
+    }
+
+    #[test]
+    fn timing_uses_the_measured_slot_duration() {
+        assert_eq!(edgenet(3_000).since_epoch_start(), Duration::from_secs(570));
+        // 200 slots left = 38 s: sleep 8 s, waking 30 s before the boundary.
+        assert_eq!(next_sleep(Some(&edgenet(9_000 - 200)), 0), Duration::from_secs(8));
+        assert_eq!(next_sleep(Some(&edgenet(9_000 - 100)), 0), Duration::from_secs(5));
+        assert_eq!(next_sleep(Some(&edgenet(100)), 0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn slot_duration_from_performance_samples() {
+        // Edgenet's samples: about 316 slots a minute.
+        assert_eq!(slot_duration_from_samples([(317, 60), (315, 60), (316, 60)]), Some(Duration::from_secs(180) / 948));
+        // Mainnet-like: 150 slots a minute = 400 ms.
+        assert_eq!(slot_duration_from_samples([(150, 60)]), Some(Duration::from_millis(400)));
+        // Nothing usable: the caller keeps its estimate.
+        assert_eq!(slot_duration_from_samples([]), None);
+        assert_eq!(slot_duration_from_samples([(0, 60), (10, 0)]), None);
+        // Absurd values are clamped.
+        assert_eq!(slot_duration_from_samples([(1, 60)]), Some(MAX_SLOT_DURATION));
+        assert_eq!(slot_duration_from_samples([(1_000_000, 60)]), Some(MIN_SLOT_DURATION));
     }
 }

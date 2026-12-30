@@ -9,7 +9,7 @@ use {
         alerts::{Alerts, describe, roll_message},
         health::Status,
         http::Shared,
-        schedule::{Observation, next_sleep},
+        schedule::{Observation, SLOT_DURATION, next_sleep, slot_duration_from_samples},
         telegram::Notifier,
     },
     epoch_stakes_sdk::client::{CrankOutcome, EpochStakesClient, Error},
@@ -18,6 +18,9 @@ use {
         time::{Duration, Instant},
     },
 };
+
+/// Performance samples (one a minute) averaged for the slot duration.
+const PERFORMANCE_SAMPLES: usize = 10;
 
 /// A successful check.
 #[derive(Debug)]
@@ -46,6 +49,15 @@ pub struct CheckFailure {
 // Built once per check: the size of the error doesn't matter.
 #[allow(clippy::result_large_err)]
 pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailure> {
+    // Best effort: without samples, the default estimate.
+    let slot_duration = match client.rpc().get_recent_performance_samples(Some(PERFORMANCE_SAMPLES)).await {
+        Ok(samples) => slot_duration_from_samples(samples.iter().map(|s| (s.num_slots, s.sample_period_secs))),
+        Err(e) => {
+            tracing::debug!("getRecentPerformanceSamples: {e}");
+            None
+        }
+    }
+    .unwrap_or(SLOT_DURATION);
     let mut outcome = None;
     let mut crank_duration = None;
     let work = async {
@@ -57,6 +69,7 @@ pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailu
             balance: 0,
             slot_index: info.slot_index,
             slots_in_epoch: info.slots_in_epoch,
+            slot_duration,
         };
         if !observation.holds_epoch() {
             let started = Instant::now();
@@ -163,6 +176,7 @@ pub async fn run(client: EpochStakesClient, shared: Arc<Shared>, mut alerts: Ale
 mod tests {
     use {
         super::*,
+        crate::schedule::SLOT_DURATION,
         epoch_stakes_sdk::{client::StakeList, list::Entry},
         solana_pubkey::Pubkey,
         solana_signature::Signature,
@@ -171,7 +185,7 @@ mod tests {
     const LOW: u64 = 500_000_000;
 
     fn obs(current: Option<u64>, balance: u64) -> Observation {
-        Observation { epoch: 7, current, balance, slot_index: 3, slots_in_epoch: 64 }
+        Observation { epoch: 7, current, balance, slot_index: 3, slots_in_epoch: 64, slot_duration: SLOT_DURATION }
     }
 
     fn updated() -> CrankOutcome {

@@ -23,7 +23,7 @@ pub struct Args {
     #[arg(long, env = "CRANK_KEYPAIR", hide_env_values = true)]
     pub keypair: String,
     /// Network name for alerts, metrics labels and explorer links (mainnet,
-    /// devnet, testnet; any other name gets no explorer links).
+    /// devnet, testnet, edgenet; any other name gets no explorer links).
     #[arg(long, env = "NETWORK")]
     pub network: String,
     /// Priority fee in micro-lamports per compute unit.
@@ -162,6 +162,8 @@ pub fn explorer_tx(network: &str, signature: &str) -> Option<String> {
         "mainnet" => "",
         "devnet" => "?cluster=devnet",
         "testnet" => "?cluster=testnet",
+        // Explorer has no edgenet preset: point it at the public RPC.
+        "edgenet" => "?cluster=custom&customUrl=https%3A%2F%2Fedgenet.solana.com",
         _ => return None,
     };
     Some(format!("https://explorer.solana.com/tx/{signature}{cluster}"))
@@ -215,6 +217,10 @@ mod tests {
     fn explorer_links() {
         assert_eq!(explorer_tx("mainnet", "S").as_deref(), Some("https://explorer.solana.com/tx/S"));
         assert_eq!(explorer_tx("devnet", "S").as_deref(), Some("https://explorer.solana.com/tx/S?cluster=devnet"));
+        assert_eq!(
+            explorer_tx("edgenet", "S").as_deref(),
+            Some("https://explorer.solana.com/tx/S?cluster=custom&customUrl=https%3A%2F%2Fedgenet.solana.com")
+        );
         assert_eq!(explorer_tx("localnet", "S"), None);
     }
 }

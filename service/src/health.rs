@@ -99,12 +99,12 @@ pub fn health(status: &Status, now: Instant, low_balance: u64) -> Health {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, crate::schedule::SLOT_DURATION};
 
     const LOW: u64 = 500_000_000;
 
     fn obs(current: Option<u64>, slot_index: u64, balance: u64) -> Observation {
-        Observation { epoch: 10, current, balance, slot_index, slots_in_epoch: 432_000 }
+        Observation { epoch: 10, current, balance, slot_index, slots_in_epoch: 432_000, slot_duration: SLOT_DURATION }
     }
 
     fn ok(o: Observation, t: Instant) -> Status {
@@ -181,5 +181,22 @@ mod tests {
         assert_eq!(health(&ok(obs(Some(10), 5, LOW), t), t, LOW).code, 200);
         let h = health(&ok(obs(Some(10), 5, 100_000_000), t), t, LOW);
         assert_eq!((h.code, reason(&h)), (503, "balance 0.1000 SOL is below the threshold 0.5000 SOL"));
+    }
+
+    #[test]
+    fn grace_follows_the_measured_slot_duration() {
+        // Edgenet: 190 ms slots. 3_000 slots = 570 s: in grace; 3_200 = 608 s: red.
+        let t = Instant::now();
+        let edgenet = |slot_index| Observation {
+            epoch: 337,
+            current: Some(336),
+            balance: LOW,
+            slot_index,
+            slots_in_epoch: 9_000,
+            slot_duration: Duration::from_millis(190),
+        };
+        assert_eq!(health(&ok(edgenet(3_000), t), t, LOW).code, 200);
+        let h = health(&ok(edgenet(3_200), t), t, LOW);
+        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 336, clock epoch 337, 10 min into the epoch"));
     }
 }
