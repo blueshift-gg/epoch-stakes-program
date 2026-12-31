@@ -1,4 +1,4 @@
-//! The HTTP server: `GET /health` and `GET /metrics`.
+//! The HTTP server: `GET /health` (also as `/<network>/health`) and `GET /metrics`.
 
 use {
     crate::{
@@ -45,7 +45,14 @@ async fn metrics_handler(State(shared): State<Arc<Shared>>) -> impl IntoResponse
 }
 
 pub fn router(shared: Arc<Shared>) -> Router {
-    Router::new().route("/health", get(health_handler)).route("/metrics", get(metrics_handler)).with_state(shared)
+    // `/<network>/health` too: the public ingress shares one host across
+    // networks and forwards the path unchanged.
+    let by_network = format!("/{}/health", shared.network);
+    Router::new()
+        .route("/health", get(health_handler))
+        .route(&by_network, get(health_handler))
+        .route("/metrics", get(metrics_handler))
+        .with_state(shared)
 }
 
 #[cfg(test)]
@@ -77,6 +84,17 @@ mod tests {
         );
         let (code, body) = get(router(shared), "/health").await;
         assert_eq!((code, body["epoch"].as_u64()), (200, Some(3)));
+    }
+
+    /// The public ingress shares one host across networks and forwards
+    /// `/<network>/health` unchanged (Traefik ignores nginx's rewrite-target).
+    #[tokio::test]
+    async fn health_also_answers_under_its_network_and_only_its_own() {
+        let shared = Arc::new(Shared { network: "devnet".into(), low_balance: 1, status: Default::default() });
+        let (code, body) = get(router(shared.clone()), "/devnet/health").await;
+        assert_eq!((code, body["reason"].as_str()), (503, Some("no check has completed yet")));
+        let (code, _) = get(router(shared), "/mainnet/health").await;
+        assert_eq!(code, 404);
     }
 
     #[tokio::test]
