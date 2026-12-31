@@ -32,13 +32,23 @@ or to Afterglow, must not need a new release (Dean).
 
 ## Design
 
-### 1. Afterglow: a new network without a release
+### 1. Afterglow: no deploy script, no release for a new network
 
-The deploy job checks out the release tag (manifests and `deploy.sh`, which
-writes the service's config and so belongs to the image's version), then
-overlays `k8s/networks/` from `origin/master`. The `network` input becomes a
-string, refused unless `k8s/networks/<network>.env` exists after the overlay.
-PR #5's `edgenet.env` and README row fold into this change.
+The deploy job works like Dean's other repos: master's checkout supplies the
+manifests and `k8s/networks/<network>.env`; the version input picks only the
+image (by digest, after checking the release tag is on master). `k8s/deploy.sh`
+goes away: the workflow creates the Kubernetes secret from the environment's
+secrets, renders the manifest with `envsubst`, applies it, waits for the
+rollout and the pod's `/health`.
+
+That needs the coordinator to take its deploy settings from environment
+variables, as the API already does: `RPC_URL`, `GENESIS_HASH`, `PAYER` (path
+of the mounted keypair), `PRIORITY_FEE`, `LOW_BALANCE_LAMPORTS`, overriding
+`coordinator.toml`, which becomes optional when `RPC_URL` is set. One more
+coordinator and API release (0.1.1) carries this; images before it cannot be
+deployed by the new workflow. The `network` input becomes a string, refused
+unless `k8s/networks/<network>.env` exists. PR #5's `edgenet.env` and README
+row fold into this change.
 
 ### 2. epoch-stakes-service deploys like Afterglow
 
@@ -47,8 +57,8 @@ PR #5's `edgenet.env` and README row fold into this change.
   no longer deploys.
 - Deploy: run by hand with `network` and `version`, from master, in the
   GitHub environment named after the network (`devnet`, `testnet`, `edgenet`,
-  `mainnet`; mainnet has required reviewers). Manifests from the tag,
-  `k8s/networks/` from master, image by digest.
+  `mainnet`; mainnet has required reviewers). Manifests and
+  `k8s/networks/` from master, image by digest (as Afterglow).
 - Environment secrets: `DEPLOY_KUBECONFIG` (the namespace's deployer, plain
   text), `CRANK_KEYPAIR`, `RPC_URL`, optional `TELEGRAM_BOT_TOKEN` and
   `TELEGRAM_CHAT_ID`. A missing `DEPLOY_KUBECONFIG` fails the deploy; nothing
@@ -79,7 +89,7 @@ Namespaces and environments for all four networks; tag `service-v0.1.0`;
 disable the cron; deploy devnet, testnet, edgenet, then mainnet (approved by
 Dean); check each `/health` and `current`; run the sync check by hand; delete
 the cron repo's `CRANK_KEYPAIR`. Then deploy Afterglow to edgenet with the
-existing `0.1.0` images.
+`0.1.1` images.
 
 ## Left to the builder
 

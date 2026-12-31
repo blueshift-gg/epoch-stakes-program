@@ -4,7 +4,7 @@
 
 **Goal:** Replace the GitHub cron crank with one epoch-stakes-service pod per network in the cluster, prove sync with a keyless check, and let Afterglow and the service deploy new networks without a release.
 
-**Architecture:** Three repos. Afterglow's deploy overlays `k8s/networks/` from master on the release tag. epoch-stakes-program's service gets Afterglow's release/deploy model (tag builds, hand-run deploy per network, scoped namespace). epoch-stakes-crank's cron becomes a read-only sync check.
+**Architecture:** Three repos. Afterglow drops `deploy.sh`: master supplies manifests and network values, the version only the image; the coordinator reads its deploy settings from env vars. epoch-stakes-program's service gets Afterglow's release/deploy model (tag builds, hand-run deploy per network, scoped namespace). epoch-stakes-crank's cron becomes a read-only sync check.
 
 **Tech Stack:** GitHub Actions, bash, envsubst, kubectl (MicroK8s, nginx ingress, cert-manager + Cloudflare origin-ca-issuer), TypeScript (tsx, vitest) in epoch-stakes-crank.
 
@@ -23,7 +23,7 @@
 
 ## Review Focus
 
-1. A network env file on master that the tag's manifests don't know: the deploy still renders only the tag's variables; a variable the tag needs but master's file lacks fails with its name.
+1. A network env file missing a value the manifest needs: the deploy fails naming the variable, before applying anything.
 2. A version whose tag doesn't exist, or isn't on master: the deploy fails before touching the cluster.
 3. The sync check when one network's RPC is down: that network reports an error and the run fails; the other networks are still checked and reported.
 4. The sync check right after an epoch boundary (current one behind, within grace): passes.
@@ -31,17 +31,24 @@
 
 ---
 
-### Task 1: Afterglow deploys networks from master
+### Task 1: Afterglow deploys without a script or a release
 
 **Files:**
-- Modify: `.github/workflows/service-deploy.yml`, `.github/workflows/coordinator.yml`, `.github/workflows/api.yml`
-- Create: `k8s/networks/edgenet.env` (as PR #5: `GENESIS_HASH=AE5oKD8UMTERYvmqBFaUepp6YFXUHzaeZfsxm4swKqFC`, `HOST=edgenet.afterglow.blueshift.gg`, `PRIORITY_FEE=0`, `LOW_BALANCE_LAMPORTS=100000000`, `INDEX_FROM_SLOT=3037762`)
-- Modify: `k8s/README.md` (edgenet row; "adding a network needs no release")
+- Modify: `coordinator/src/config.rs` (env overrides), `coordinator/src/main.rs` (`--config` optional when `RPC_URL` is set)
+- Modify: `k8s/base/coordinator.yaml`, `k8s/base/api.yaml` (settings as env from `${...}` values and the secret; no `SECRETS_SHA` from a script: the workflow computes it)
+- Delete: `k8s/deploy.sh`
+- Modify: `.github/workflows/service-deploy.yml`, `coordinator.yml`, `api.yml`, `ci.yml` (k8s job renders inline)
+- Create: `k8s/networks/edgenet.env` (`GENESIS_HASH=AE5oKD8UMTERYvmqBFaUepp6YFXUHzaeZfsxm4swKqFC`, `HOST=edgenet.afterglow.blueshift.gg`, `PRIORITY_FEE=0`, `LOW_BALANCE_LAMPORTS=100000000`, `INDEX_FROM_SLOT=3037762`)
+- Modify: `k8s/README.md`, `README.md` coordinator config section
 
-- [ ] **Step 1:** In `service-deploy.yml`, after the tag checkout and the is-on-master check, add a step `Network settings from master` running `git checkout origin/master -- k8s/networks/` and refusing unless `k8s/networks/$NETWORK.env` exists. Keep the tag checkout for manifests and `deploy.sh`.
-- [ ] **Step 2:** In `coordinator.yml` and `api.yml`, make `network` `type: string` (description lists the files in `k8s/networks/`).
-- [ ] **Step 3:** Verify: `actionlint` (if installed) or `python3 -c 'import yaml,sys;[yaml.safe_load(open(f)) for f in sys.argv[1:]]' .github/workflows/*.yml`; `k8s/deploy.sh --render coordinator edgenet ghcr.io/x@sha256:0` prints a manifest.
-- [ ] **Step 4:** Commit `deploy: network settings from master, so a new network needs no release`.
+- [ ] **Step 1: Tests** in config.rs: `Config::from_sources(file: Option<&str>, env: impl Fn(&str) -> Option<String>)`: env alone with `RPC_URL` gives a config with defaults; env values override the file's `rpc`, `genesis_hash`, `payer`, `priority_fee`, `low_balance_lamports`; empty env values count as unset; no file and no `RPC_URL` is an error naming both; a non-numeric `PRIORITY_FEE` is an error naming it.
+- [ ] **Step 2:** Run `cargo test -p afterglow-coordinator config`: FAIL.
+- [ ] **Step 3:** Implement; `main` reads the file only if it exists or `--config` was given explicitly.
+- [ ] **Step 4:** PASS; clippy -D warnings.
+- [ ] **Step 5:** Manifests: coordinator gets `RPC_URL` (secretKeyRef `rpc-url`), `GENESIS_HASH`, `PRIORITY_FEE`, `LOW_BALANCE_LAMPORTS` (from the env file via envsubst), `PAYER=/etc/afterglow/payer.json` (secret key `payer.json` mounted). API keeps its env, with secrets by secretKeyRef. Keep the `secrets-sha` annotation, filled by the workflow.
+- [ ] **Step 6:** Workflow: check out master (the dispatch ref); refuse a missing `k8s/networks/$NETWORK.env`; check the tag `<service>-v<version>` exists and is on master; find the digest; write the kubeconfig (umask 077); create the secret from the environment's secrets with `--from-file` of temp files, `--dry-run=client -o yaml`, hash it into `SECRETS_SHA`, apply; source the env file, check every variable the manifest uses is set, `envsubst` with an explicit variable list, apply; `rollout status`; wait for `/health` by port-forward. `network` is `type: string`.
+- [ ] **Step 7:** CI `k8s` job: render every service and network with the same envsubst list and kubeconform them.
+- [ ] **Step 8:** Commit `deploy: no script, settings from master, the version picks the image`.
 
 ### Task 2: Service namespaces, ingress and network values
 
@@ -62,7 +69,7 @@
 - Modify: `docs/service-setup.md`, `README.md` (service section)
 
 - [ ] **Step 1:** Release job: on push of tags `service-v*`, check the tag is on master, `cargo test --locked -p epoch-stakes-service -p epoch-stakes-sdk --lib`, build and push `…-service:X.Y.Z` (version from the tag). No push-to-master trigger.
-- [ ] **Step 2:** Deploy job: `workflow_dispatch` inputs `network` (string) and `version`; runs only on `refs/heads/master`; `environment: ${{ inputs.network }}`; checks out `refs/tags/service-v<version>`, checks it is on master, overlays `k8s/networks/` from `origin/master`, refuses a missing env file; finds the image digest; writes `DEPLOY_KUBECONFIG` (plain) to `$RUNNER_TEMP` with umask 077, failing if empty; creates secret `epoch-stakes-<network>` from `CRANK_KEYPAIR`, `RPC_URL` and Telegram (when both set) via files or `--from-literal` with `--dry-run=client | kubectl apply`; applies the three manifests by envsubst with the image by digest; waits for rollout and `/health` (as today). Remove the `NETWORKS` matrix and the `ghcr-secret` rewrite.
+- [ ] **Step 2:** Deploy job: `workflow_dispatch` inputs `network` (string) and `version`; runs only on `refs/heads/master`; `environment: ${{ inputs.network }}`; checks out master, refuses a missing env file, checks the tag `service-v<version>` exists and is on master; finds the image digest; writes `DEPLOY_KUBECONFIG` (plain) to `$RUNNER_TEMP` with umask 077, failing if empty; creates secret `epoch-stakes-<network>` from `CRANK_KEYPAIR`, `RPC_URL` and Telegram (when both set) via files or `--from-literal` with `--dry-run=client | kubectl apply`; applies the three manifests by envsubst with the image by digest; waits for rollout and `/health` (as today). Remove the `NETWORKS` matrix and the `ghcr-secret` rewrite.
 - [ ] **Step 3:** `docs/service-setup.md`: rewrite for this flow (namespace.sh, environment secrets, mainnet reviewers, tag, deploy, the DNS record, the sync check). Keep "same key as the crank" and the sigmabuffer.
 - [ ] **Step 4:** Verify: YAML parses; `actionlint` if installed.
 - [ ] **Step 5:** Commit `deploy: release by tag, deploy one network by hand, scoped kubeconfig`.
@@ -88,4 +95,4 @@
 - [ ] Tag `service-v0.1.0` on master; wait for the image.
 - [ ] Disable the cron workflow; deploy devnet, testnet, edgenet, mainnet; each `/health` green; `current` at the clock epoch everywhere; run the sync check by hand: green.
 - [ ] Delete `CRANK_KEYPAIR` from the epoch-stakes-crank repo secrets.
-- [ ] Deploy Afterglow coordinator then API to edgenet, version 0.1.0; check `/health`, `/api/health`, `/api/v1/summary`. Close PR #5.
+- [ ] Deploy Afterglow coordinator then API to edgenet, version 0.1.1 (tagged after Task 1 merges); check `/health`, `/api/health`, `/api/v1/summary`. Close PR #5.
