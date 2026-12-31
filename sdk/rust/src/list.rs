@@ -19,6 +19,23 @@ pub fn sort_canonical(entries: &mut [Entry]) {
     });
 }
 
+/// The next epoch's list as predicted from live vote-account stakes
+/// (`getVoteAccounts`' `activatedStake`): the runtime fixes an epoch's stakes
+/// an epoch ahead, so during epoch N the live stakes are the best guess at
+/// N + 1's. Zero stakes, unparsable addresses and duplicates are dropped.
+/// Only a guess: `update` verifies every stake, so a wrong one fails there.
+pub fn predict<'a>(live: impl IntoIterator<Item = (&'a str, u64)>) -> Vec<Entry> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries: Vec<Entry> = live
+        .into_iter()
+        .filter(|(_, stake)| *stake > 0)
+        .filter_map(|(address, stake)| Some(Entry { address: address.parse().ok()?, stake }))
+        .filter(|e| seen.insert(e.address))
+        .collect();
+    sort_canonical(&mut entries);
+    entries
+}
+
 /// Whether `entries` is in canonical order with no duplicates or zero stakes.
 pub fn is_canonical(entries: &[Entry]) -> bool {
     entries.iter().all(|e| e.stake > 0)
@@ -36,6 +53,16 @@ pub fn encode_addresses(entries: &[Entry]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prediction_is_the_staked_vote_accounts_in_canonical_order() {
+        let a = Pubkey::new_from_array([1; 32]);
+        let b = Pubkey::new_from_array([2; 32]);
+        let c = Pubkey::new_from_array([3; 32]);
+        let (sa, sb, sc) = (a.to_string(), b.to_string(), c.to_string());
+        let live = [(sb.as_str(), 7), (sa.as_str(), 7), (sc.as_str(), 0), ("not a key", 9), (sb.as_str(), 7)];
+        assert_eq!(predict(live), vec![Entry { address: a, stake: 7 }, Entry { address: b, stake: 7 }]);
+    }
 
     #[test]
     fn sorts_by_stake_then_bytes() {

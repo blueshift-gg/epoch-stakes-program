@@ -120,6 +120,21 @@ pub fn next_wake(last: Option<&Observation>, consecutive_failures: u32) -> Wake 
     }
 }
 
+/// How long before the boundary to write the next epoch's predicted list.
+/// Halving the sleep guarantees a check between this and half of it.
+pub const PREPARE_WINDOW: Duration = Duration::from_secs(120);
+
+/// The epoch to prepare now, if any: the next one, once per epoch
+/// (`attempted` is the last epoch a prepare was tried for), inside
+/// [`PREPARE_WINDOW`] but not so close that writing it would delay the
+/// boundary watch, and only while `current` holds the clock epoch.
+pub fn to_prepare(last: &Observation, attempted: Option<u64>) -> Option<u64> {
+    let next = last.epoch + 1;
+    let left = last.until_boundary();
+    (last.holds_epoch() && left <= PREPARE_WINDOW && left > WATCH_WINDOW * 2 && attempted < Some(next))
+        .then_some(next)
+}
+
 /// How often to read the slot while watching for the boundary: about twice
 /// a slot.
 pub fn watch_interval(slot_duration: Duration) -> Duration {
@@ -178,6 +193,17 @@ mod tests {
         assert_eq!(watch_interval(Duration::from_millis(400)), Duration::from_millis(200));
         assert_eq!(watch_interval(Duration::from_millis(190)), Duration::from_millis(95));
         assert_eq!(watch_interval(Duration::from_millis(40)), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn prepares_the_next_epoch_once_inside_two_minutes() {
+        let at = |slots_left: u64| obs(Some(10), 432_000 - slots_left); // 400 ms slots
+        assert_eq!(to_prepare(&at(250), None), Some(11)); // 100 s left
+        assert_eq!(to_prepare(&at(500), None), None); // 200 s left: too early
+        assert_eq!(to_prepare(&at(250), Some(11)), None); // already tried this epoch
+        assert_eq!(to_prepare(&at(250), Some(10)), Some(11)); // last epoch's try
+        assert_eq!(to_prepare(&at(20), None), None); // 8 s left: would delay the watch
+        assert_eq!(to_prepare(&obs(Some(9), 431_800), None), None); // behind: crank first
     }
 
     #[test]

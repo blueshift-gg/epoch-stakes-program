@@ -9,10 +9,13 @@ use {
         alerts::{Alerts, describe, escape_html, redact, roll_message},
         health::Status,
         http::Shared,
-        schedule::{Observation, SLOT_DURATION, WATCH_WINDOW, Wake, next_wake, slot_duration_from_samples, watch_interval},
+        schedule::{
+            Observation, SLOT_DURATION, WATCH_WINDOW, Wake, next_wake, slot_duration_from_samples, to_prepare,
+            watch_interval,
+        },
         telegram::Notifier,
     },
-    epoch_stakes_sdk::client::{CrankOutcome, EpochStakesClient, Error},
+    epoch_stakes_sdk::client::{CrankOutcome, EpochStakesClient, Error, Prepared},
     std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -48,17 +51,19 @@ pub struct CheckFailure {
 /// estimate that ran ahead of the cluster).
 const WATCH_TIMEOUT: Duration = WATCH_WINDOW.saturating_mul(3);
 
-/// Read the clock epoch and `current`; crank if `current` is behind; then the
+/// Read the clock epoch and `current`; crank if `current` is behind (from
+/// `prepared` if it was written for this epoch); then the
 /// payer balance, since the crank is what spends it, and the slot duration,
 /// which only times the next wake: neither delays a roll.
 // Built once per check: the size of the error doesn't matter.
 #[allow(clippy::result_large_err)]
-pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailure> {
+pub async fn check(client: &EpochStakesClient, prepared: Option<&Prepared>) -> Result<CheckReport, CheckFailure> {
     let mut outcome = None;
     let mut crank_duration = None;
     let work = async {
-        let info = client.rpc().get_epoch_info().await.map_err(Error::from)?;
-        let (current, _) = client.fetch().await?;
+        let (info, fetched) = tokio::join!(client.rpc().get_epoch_info(), client.fetch());
+        let info = info.map_err(Error::from)?;
+        let (current, _) = fetched?;
         let mut observation = Observation {
             epoch: info.epoch,
             current: current.map(|c| c.epoch),
@@ -70,7 +75,16 @@ pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailu
         };
         if !observation.holds_epoch() {
             let started = Instant::now();
-            let result = client.crank().await;
+            let result = match prepared.filter(|p| p.list.epoch == info.epoch) {
+                Some(p) => client.crank_prepared(p).await.map(|(outcome, missed)| {
+                    match missed {
+                        Some(why) => tracing::info!("epoch {}: the prepared list was rejected ({why}); quoted it instead", info.epoch),
+                        None => tracing::info!("epoch {}: published from the prepared list", info.epoch),
+                    }
+                    outcome
+                }),
+                None => client.crank().await,
+            };
             crank_duration = Some(started.elapsed());
             let done = result?;
             observation.current = Some(match &done {
@@ -193,12 +207,21 @@ pub async fn run(
             notifier.send(&message).await;
         }
     });
+    let mut prepared: Option<Prepared> = None;
+    let mut attempted: Option<u64> = None;
     loop {
-        let result = check(&client).await;
+        let result = check(&client, prepared.as_ref()).await;
         let (messages, wake, slot_duration) = {
             let mut status = shared.status();
             let now = Instant::now();
             let messages = apply(result, &mut status, &mut alerts, &context, now);
+            // Its epoch is published: the prepared list was used, or replaced
+            // by a quoted one, and its buffer closed either way.
+            if let (Some(p), Some(o)) = (&prepared, &status.observation)
+                && o.current >= Some(p.list.epoch)
+            {
+                prepared = None;
+            }
             let wake = next_wake(status.observation.as_ref(), status.consecutive_failures);
             status.next_check_at = Some(
                 now + match wake {
@@ -212,6 +235,24 @@ pub async fn run(
             if sender.send(message).is_err() {
                 tracing::error!("the alert task stopped");
             }
+        }
+        let prepare = shared.status().observation.and_then(|o| to_prepare(&o, attempted));
+        if let Some(epoch) = prepare {
+            attempted = Some(epoch);
+            let started = Instant::now();
+            match client.prepare(epoch).await {
+                Ok(p) => {
+                    tracing::info!(
+                        "epoch {epoch}: prepared {} entries in {} ms",
+                        p.list.entries.len(),
+                        started.elapsed().as_millis()
+                    );
+                    prepared = Some(p);
+                }
+                Err(e) => tracing::warn!("epoch {epoch}: preparing failed: {}", redact(&e.to_string(), &context.rpc_url)),
+            }
+            // Time passed while writing: check again for a fresh wake.
+            continue;
         }
         match wake {
             Wake::After(sleep) => tokio::time::sleep(sleep).await,

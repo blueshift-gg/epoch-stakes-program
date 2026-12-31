@@ -107,7 +107,8 @@ async fn close_leftover_buffers(client: &EpochStakesClient, rpc_url: &str) {
             return;
         }
     };
-    for epoch in [epoch.saturating_sub(1), epoch] {
+    // The next epoch's too: a list prepared before a restart.
+    for epoch in [epoch.saturating_sub(1), epoch, epoch + 1] {
         match client.close_leftover_sigmabuffer(epoch).await {
             Ok(Some(signature)) => tracing::info!("closed the leftover buffer for epoch {epoch}, signature {signature}"),
             Ok(None) => {}
