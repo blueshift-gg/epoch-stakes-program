@@ -219,32 +219,35 @@ RPC_URL=https://api.devnet.solana.com CRANK_KEYPAIR=~/keys/crank.json NETWORK=de
   cargo run -p epoch-stakes-service
 ```
 
-**Deploying it.** `.github/workflows/deploy-service.yml` runs on pushes to `master` that touch the
-service, the Rust SDK, the program, `k8s/` or the lockfile, and by hand. It tests, pushes
-`ghcr.io/<repo>-service:<sha>` and `:latest`, then, from `master` only, deploys each network in
-the repo variable `NETWORKS` (comma list, e.g. `devnet,testnet,edgenet,mainnet`; unset deploys
-nothing). The networks other than mainnet deploy each on its own, so one failing never stops
-another; mainnet deploys last, only after all of them succeeded (mainnet alone is refused). Each
-deploy (`.github/workflows/deploy-network.yml`) runs in the GitHub environment named after the
-network, writes the k8s secret `epoch-stakes-<network>`, applies `k8s/base` with the values in
-`k8s/networks/<network>.env` (`HOST`, `SIGMABUFFER`, which must be set, `PRIORITY_FEE`,
-`LOW_BALANCE_SOL`), waits for the rollout, then polls the pod's `/health` until it is 200 (5 minutes
-at most).
+**Deploying it.** `.github/workflows/service.yml`. A push to a branch never deploys.
+
+1. Push a tag `service-vX.Y.Z` on `master`: it tests the service and the Rust SDK and pushes
+   `ghcr.io/<repo>-service:X.Y.Z`. A released version is never rebuilt.
+2. Run the workflow by hand with a `network` and a `version` (`gh workflow run service.yml -f
+   network=devnet -f version=0.1.0`). It deploys that image, by digest, with master's `k8s/base`
+   and `k8s/networks/<network>.env` (`HOST`, `SIGMABUFFER`, which must be set, `PRIORITY_FEE`,
+   `LOW_BALANCE_SOL`), so a new network or a changed value needs no release. It runs in the GitHub
+   environment named after the network, writes the k8s secret `epoch-stakes-<network>`, waits for
+   the rollout, then polls the pod's `/health` until it is 200 (5 minutes at most).
+
+Each network has its own namespace, `epoch-stakes-<network>`, made once by
+`k8s/setup/namespace.sh` with a deployer that can change nothing outside it. Its public `/health` is
+`https://epoch-stakes.blueshift.gg/<network>/health`.
 
 **Give the `mainnet` environment required reviewers** (Settings → Environments → mainnet → Required
 reviewers), so a mainnet deploy waits for a person to approve it.
 
-| Secret | Where | |
-|---|---|---|
-| `CRANK_KEYPAIR`, `RPC_URL` | each network's environment (`devnet`, `testnet`, `edgenet`, `mainnet`) | each network has its own new key |
-| `KUBE_CONFIG` | repo | base64 kubeconfig |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | repo | optional |
-| `GHCR_TOKEN` | repo | optional: only to rewrite the namespace's shared `ghcr-secret` |
+| Secret (each network's environment: `devnet`, `testnet`, `edgenet`, `mainnet`) | |
+|---|---|
+| `DEPLOY_KUBECONFIG` | the namespace's deployer, as `k8s/setup/namespace.sh` writes it |
+| `CRANK_KEYPAIR` | the crank key (`epochww…`), as a JSON byte array |
+| `RPC_URL` | this network's RPC |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | optional, both or neither |
 
 The pod runs with `replicas: 1` and `strategy: Recreate`. Its liveness probe is a TCP check, not
 `/health`, so a low balance never restarts it, and there is no readiness probe, so a red pod still
 serves its reason through the ingress, which exposes only `/health`. Prometheus scrapes `/metrics`
-by pod annotation. Keep each crank key's balance small (a few SOL). `docs/service-setup.md` walks
+by pod annotation. Keep the crank key's balance small (a few SOL per network). `docs/service-setup.md` walks
 through setting up a network.
 
 ### Costs (mainnet, about 690 staked validators)

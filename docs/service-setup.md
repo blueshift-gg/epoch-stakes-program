@@ -1,97 +1,66 @@
 # Setting up epoch-stakes-service on a network
 
-Do one network at a time, devnet first, then testnet, then edgenet, then mainnet, and finish each network's
-checks before starting the next. Mainnet funding, secrets and deploys are done by the owner.
+Every network runs its own pod, in its own namespace, with the crank key
+`epochwwQPFoT2ieCm89LiSYLmE54etuSjTiicdPCJxg` and its sigmabuffer
+`GPjuBstdW3LcEuvYteJsB45Y84x3gv37b79kdbhSv9AJ`, which exists on devnet, testnet, edgenet and
+mainnet. Mainnet deploys wait for an approver.
 
-Below, `NET` is `devnet`, `testnet`, `edgenet` or `mainnet`, and `PREFIX` is the same name in capitals.
+Below, `NET` is `devnet`, `testnet`, `edgenet` or `mainnet`.
 
-```sh
-NET=devnet PREFIX=DEVNET RPC=<this network's RPC URL>
-# edgenet: NET=edgenet PREFIX=EDGENET RPC=https://edgenet.solana.com
-```
+## Once per cluster
 
-The TS crank does not know edgenet's public RPC, so for edgenet always pass
-`EDGENET_RPC_URL` (step 3).
+The ingress uses the cluster's `ClusterOriginIssuer` `afterglow-origin-ca`
+(`kubectl get clusteroriginissuer afterglow-origin-ca` must be READY). DNS: one proxied record
+for `epoch-stakes.blueshift.gg` pointing at the cluster's ingress, like the other services' hosts.
 
-## 1. Make a new key
+## 1. A new key, or the crank key
 
-Each network gets its own new key. Do not reuse the GitHub crank's key.
+Use the crank key above. A different key needs its own sigmabuffer first: run the TS crank's
+`ensureSigmabuffer` once with it on that network, and set `SIGMABUFFER` in
+`k8s/networks/$NET.env` to `solana create-address-with-seed --from <key> epoch-stakes-sigmabuffer
+BPFLoaderUpgradeab1e11111111111111111111111`. Fund the key with about 1 SOL per network.
 
-```sh
-solana-keygen new --no-bip39-passphrase -o ~/keys/epoch-stakes-service-$NET.json
-KEY=$(solana-keygen pubkey ~/keys/epoch-stakes-service-$NET.json)
-```
-
-## 2. Fund it with about 1 SOL
-
-On devnet or testnet, run `solana airdrop 1 $KEY -u $RPC` or transfer the SOL. On mainnet, the
-owner transfers it. Keep the balance small.
-
-## 3. Deploy its sigmabuffer with the TS crank
-
-The service cannot deploy a sigmabuffer. Only `ensureSigmabuffer` in `epoch-stakes-crank` can. Run
-that crank once with the new key on this network only. It deploys the sigmabuffer, which costs
-about 0.006 SOL, and the new key keeps the upgrade authority. If `current` is behind, the run also
-rolls it, which is safe because cranking is idempotent.
+## 2. Namespace and deployer (cluster admin)
 
 ```sh
-cd /Users/elon/dev/blueshift/epoch-stakes-crank && npm ci
-CRANK_KEYPAIR=~/keys/epoch-stakes-service-$NET.json CLUSTERS=$NET ${PREFIX}_RPC_URL=$RPC npm run -s crank
-SIGMA=$(solana create-address-with-seed --from $KEY epoch-stakes-sigmabuffer BPFLoaderUpgradeab1e11111111111111111111111)
-solana program show $SIGMA -u $RPC        # Authority: $KEY
+k8s/setup/namespace.sh $NET <public API server URL> ~/epoch-stakes-$NET.kubeconfig
 ```
 
-If Telegram is configured, this run also sends the 🛠 "deployed the crank's sigmabuffer" alert.
+It creates `epoch-stakes-$NET` with a resource cap, copies `default/ghcr-secret` in, and writes a
+kubeconfig whose deployer can change nothing outside the namespace. Running it again changes
+nothing; it refuses to overwrite an existing file.
 
-## 4. Set the secrets, the values and DNS
+## 3. The network's GitHub environment
 
 ```sh
-cd /Users/elon/dev/blueshift/epoch-stakes-program
-# This network's secrets live in the GitHub environment named after it.
-gh secret set CRANK_KEYPAIR --env $NET < ~/keys/epoch-stakes-service-$NET.json
-gh secret set RPC_URL --env $NET --body "$RPC"
-# Once, repo-wide: KUBE_CONFIG (base64), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
-# GHCR_TOKEN only if the shared ghcr-secret must be rewritten.
+gh secret set DEPLOY_KUBECONFIG --env $NET < ~/epoch-stakes-$NET.kubeconfig
+gh secret set CRANK_KEYPAIR --env $NET < <crank keypair file>
+gh secret set RPC_URL --env $NET            # prompts; nothing in shell history
+gh secret set TELEGRAM_BOT_TOKEN --env $NET # optional, with TELEGRAM_CHAT_ID
+gh secret set TELEGRAM_CHAT_ID --env $NET
+rm ~/epoch-stakes-$NET.kubeconfig
 ```
 
-`gh secret set --env` creates the environment if it is missing. For mainnet, open Settings →
-Environments → mainnet in the repo and add required reviewers, so every mainnet deploy waits for
-approval. Do this before mainnet is listed in `NETWORKS`.
+`gh secret set --env` creates the environment. For mainnet, add required reviewers (Settings →
+Environments → mainnet) before its first deploy.
 
-In `k8s/networks/$NET.env`, set `SIGMABUFFER=$SIGMA`. The deploy refuses to run without it, and the
-pod refuses to start without it. On mainnet, also set `PRIORITY_FEE` to the
-owner's value. Confirm `HOST`, create its DNS record, and open a PR to `master` with the change.
-
-## 5. Enable the network and deploy
+## 4. Release and deploy
 
 ```sh
-gh variable set NETWORKS --body devnet     # later devnet,testnet, then devnet,testnet,edgenet, then devnet,testnet,edgenet,mainnet
-# Mainnet always deploys after the others went green, and waits for a reviewer.
+git tag -m service-v0.1.0 service-v0.1.0 && git push origin service-v0.1.0   # once per release
+gh workflow run service.yml -f network=$NET -f version=0.1.0
 ```
 
-Then merge the env-file PR, or run "Deploy service" by hand from Actions on `master` (other
-branches only build). Each deploy ends by polling the pod's `/health` until it is 200.
+The deploy ends by polling the pod's `/health` until it is 200. A new network needs only its
+`k8s/networks/$NET.env` on master and steps 2 and 3, never a release.
 
-## 6. Check it
+## 5. Check it
 
 ```sh
-kubectl get deploy epoch-stakes-$NET -o jsonpath='{.spec.replicas} {.spec.strategy.type}'   # 1 Recreate
-curl -s -w ' %{http_code}\n' https://<HOST>/health                                          # 200 {"epoch":..,"current":..,"balance_sol":..}
-kubectl logs deploy/epoch-stakes-$NET | head                                                # cranking <NET> as <KEY> via sigmabuffer <SIGMA>
+curl -s -w ' %{http_code}\n' https://epoch-stakes.blueshift.gg/$NET/health   # 200 {"epoch":..,"current":..,"balance_sol":..}
+kubectl -n epoch-stakes-$NET logs deploy/epoch-stakes-$NET | head            # cranking $NET as epochww… via sigmabuffer GPju…
 ```
 
-On devnet, also run the release gate. Each check should turn red, then green again:
-
-- Set `LOW_BALANCE_SOL=100` in `devnet.env` and redeploy. Expect a 503 with a reason containing
-  `below the threshold`, and one ⚠️ alert. Then restore the value and expect a 200.
-- Set the devnet environment's `RPC_URL` to a URL that cannot be reached and redeploy (the deploy's
-  own `/health` wait fails, as it should). Within about 3 minutes, expect
-  a 503 starting `check failing:` and one ❌ alert after the second failed check. Then restore the URL and expect a 200 and a ✅
-  alert.
-
-Add the network's `/health` URL to the uptime monitor. Then watch one epoch boundary: the 🔄 alert
-should come from the service, signed by the new key.
-
-Until the GitHub crank's schedule is removed, both cranks run. They use different keys, so they
-never share a buffer. At worst one loses the race, gets `AlreadyUpdated` and closes its buffer,
-which refunds the rent.
+The keyless sync check in `blueshift-gg/epoch-stakes-crank` (`check.yml`, every 10 minutes)
+compares each network's epoch with `current` and fails, and alerts, when one stays behind.
+Nothing else cranks: one crank per network, so no two ever share the sigmabuffer.
