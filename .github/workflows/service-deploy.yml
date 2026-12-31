@@ -127,11 +127,20 @@ jobs:
           umask 077
           export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
           printf '%s' "$DEPLOY_KUBECONFIG" >"$KUBECONFIG"
-          kubectl port-forward "deployment/epoch-stakes-$NETWORK_NAME" 18080:8080 >"$RUNNER_TEMP/pf.log" 2>&1 &
-          trap 'kill $! 2>/dev/null' EXIT
-          code=''
+          # kubectl picks a free port, and a tunnel that died (a pod restart) is
+          # opened again.
+          pf='' port='' code=''
+          trap '[ -z "$pf" ] || kill "$pf" 2>/dev/null || true' EXIT
           for _ in $(seq 60); do
-            code=$(curl -s -o "$RUNNER_TEMP/health.json" -w '%{http_code}' http://127.0.0.1:18080/health || true)
+            if [ -z "$pf" ] || ! kill -0 "$pf" 2>/dev/null; then
+              : >"$RUNNER_TEMP/pf.log"
+              kubectl port-forward "deployment/epoch-stakes-$NETWORK_NAME" :8080 >"$RUNNER_TEMP/pf.log" 2>&1 &
+              pf=$!
+              sleep 3
+              port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$RUNNER_TEMP/pf.log")
+            fi
+            if [ -z "$port" ]; then kill "$pf" 2>/dev/null || true; pf=''; sleep 2; continue; fi
+            code=$(curl -s -m 10 -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "http://127.0.0.1:$port/health" || true)
             if [ "$code" = 200 ]; then
               echo "/health: $(cat "$RUNNER_TEMP/health.json")"
               exit 0

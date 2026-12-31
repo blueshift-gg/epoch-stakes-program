@@ -32,7 +32,16 @@ nothing; it refuses to overwrite an existing file.
 
 ## 3. The network's GitHub environment
 
+Create it first, deployable from `master` only, so no other branch's workflow can read its
+secrets (the crank key is the same on every network, mainnet included). Mainnet also gets a
+required reviewer.
+
 ```sh
+R=repos/blueshift-gg/epoch-stakes-program
+gh api -X PUT $R/environments/$NET --input - <<<'{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+gh api -X POST $R/environments/$NET/deployment-branch-policies -f name=master -f type=branch
+# mainnet only: add "reviewers":[{"type":"User","id":<your user id>}] to the PUT above
+
 gh secret set DEPLOY_KUBECONFIG --env $NET < ~/epoch-stakes-$NET.kubeconfig
 gh secret set CRANK_KEYPAIR --env $NET < <crank keypair file>
 gh secret set RPC_URL --env $NET            # prompts; nothing in shell history
@@ -41,8 +50,7 @@ gh secret set TELEGRAM_CHAT_ID --env $NET
 rm ~/epoch-stakes-$NET.kubeconfig
 ```
 
-`gh secret set --env` creates the environment. For mainnet, add required reviewers (Settings →
-Environments → mainnet) before its first deploy.
+`gh secret set --env` does not create the environment; without the step above it fails.
 
 ## 4. Release and deploy
 
