@@ -91,6 +91,8 @@ pub enum Error {
     IncompleteCandidates { found: u64, total: u64 },
     #[error("no staked vote accounts found")]
     Empty,
+    #[error("preparing the next epoch's list needs a sigmabuffer deployment")]
+    NoSigmabuffer,
 }
 
 impl From<ClientError> for Error {
@@ -120,6 +122,15 @@ pub enum CrankOutcome {
     /// could not be closed afterwards, if it couldn't (its rent is stranded
     /// until a later close).
     Updated { list: StakeList, signature: Signature, buffer_left_open: Option<String> },
+}
+
+/// The next epoch's predicted list, already written to its buffer by
+/// [`EpochStakesClient::prepare`]: at the boundary, one `update` publishes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    pub buffer: Pubkey,
+    /// `list.epoch` is the epoch it was prepared for.
+    pub list: StakeList,
 }
 
 /// What [`EpochStakesClient::publish`] did.
@@ -429,6 +440,65 @@ impl EpochStakesClient {
 
     async fn send_update(&self, buffer: Pubkey, offset: u32) -> Result<Signature> {
         self.send(vec![instructions::update(buffer, offset)], &[]).await
+    }
+
+    /// Before `epoch` begins, predict its list from live stakes
+    /// ([`list::predict`]) and write it to that epoch's sigmabuffer, so the
+    /// boundary costs one `update` ([`Self::crank_prepared`]). A buffer
+    /// already there (an earlier attempt) is closed and written again.
+    pub async fn prepare(&self, epoch: u64) -> Result<Prepared> {
+        let program = self.sigmabuffer.ok_or(Error::NoSigmabuffer)?;
+        let config = RpcGetVoteAccountsConfig {
+            keep_unstaked_delinquents: Some(false),
+            commitment: Some(CommitmentConfig::confirmed()),
+            ..Default::default()
+        };
+        let status = self.rpc.get_vote_accounts_with_config(config).await?;
+        let live = status.current.iter().chain(&status.delinquent).map(|v| (v.vote_pubkey.as_str(), v.activated_stake));
+        let entries = list::predict(live);
+        if entries.is_empty() {
+            return Err(Error::Empty);
+        }
+        let total_stake = entries.iter().map(|e| e.stake).sum();
+        self.ensure_capacity(entries.len()).await?;
+
+        let bytes = list::encode_addresses(&entries);
+        let seed = Self::sigmabuffer_seed(epoch);
+        let buffer = sigmabuffer::buffer_address(&self.payer(), &seed, &program);
+        if self.rpc.get_account_with_commitment(&buffer, self.rpc.commitment()).await?.value.is_some() {
+            self.send(vec![sigmabuffer::close(program, buffer, self.payer())], &[]).await?;
+        }
+        let lamports = self.rpc.get_minimum_balance_for_rent_exemption(bytes.len()).await?;
+        self.send(vec![sigmabuffer::create(self.payer(), &seed, lamports, bytes.len() as u64, program)], &[])
+            .await?;
+        self.write_chunks(&bytes, |offset, chunk| sigmabuffer::write(program, buffer, self.payer(), offset, chunk))
+            .await?;
+        Ok(Prepared { buffer, list: StakeList { epoch, total_stake, entries } })
+    }
+
+    /// Publish `prepared` once its epoch has begun: one `update`, then the
+    /// buffer is closed. If the program rejects the prediction (a stake, the
+    /// order or the total is off), fall back to [`Self::crank`], which closes
+    /// the same buffer and publishes the quoted list. Call it only once the
+    /// clock epoch is `prepared.list.epoch`: before that, `update` reports
+    /// the old epoch as already published.
+    ///
+    /// Also returns why the prediction was rejected, if it was.
+    pub async fn crank_prepared(&self, prepared: &Prepared) -> Result<(CrankOutcome, Option<String>)> {
+        let Some(program) = self.sigmabuffer else { return Ok((self.crank().await?, None)) };
+        match self.send_update(prepared.buffer, 0).await {
+            Ok(signature) => {
+                let closed = self.send(vec![sigmabuffer::close(program, prepared.buffer, self.payer())], &[]).await;
+                let Published { signature, buffer_left_open } = finish_publish(Ok(signature), closed)?;
+                Ok((CrankOutcome::Updated { list: prepared.list.clone(), signature, buffer_left_open }, None))
+            }
+            Err(e) if is_already_updated(&e) => {
+                let _ = self.send(vec![sigmabuffer::close(program, prepared.buffer, self.payer())], &[]).await;
+                Ok((CrankOutcome::UpToDate { epoch: prepared.list.epoch }, None))
+            }
+            Err(Error::Simulation { err, .. }) => Ok((self.crank().await?, Some(err))),
+            Err(e) => Err(e),
+        }
     }
 
     /// Bring `current` up to date with the clock epoch, if it isn't already.

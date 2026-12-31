@@ -1,8 +1,10 @@
 //! `/health`: green only when the thing it watches is working.
 //!
-//! Green needs a successful check less than [`FRESHNESS`] old, and `current`
-//! on the clock epoch (or the epoch younger than [`GRACE`]), and the payer
-//! funded. One failed check inside the window stays green while retries run;
+//! Green needs a fresh successful check, and `current` on the clock epoch (or
+//! the epoch younger than [`GRACE`]), and the payer funded. Fresh means less
+//! than [`FRESHNESS`] old, or the loop's planned next check is less than
+//! [`FRESHNESS`] overdue: far from a boundary it sleeps for hours on purpose.
+//! One failed check inside the window stays green while retries run;
 //! [`FRESHNESS`] without a success turns it red with the last error.
 
 use {
@@ -11,10 +13,12 @@ use {
     std::time::{Duration, Instant},
 };
 
-/// How old the last successful check may be.
+/// How old the last successful check, or how overdue the planned next one,
+/// may be.
 pub const FRESHNESS: Duration = Duration::from_secs(180);
-/// How long into an epoch `current` may still be behind.
-pub const GRACE: Duration = Duration::from_secs(600);
+/// How long into an epoch `current` may still be behind. The crank watches
+/// for the boundary slot and rolls within seconds.
+pub const GRACE: Duration = Duration::from_secs(60);
 /// How long the RPC node's slot may stand still before a check fails.
 pub const STUCK_AFTER: Duration = Duration::from_secs(60);
 
@@ -29,6 +33,8 @@ pub struct Status {
     pub observation: Option<Observation>,
     /// When that observation was made.
     pub observed_at: Option<Instant>,
+    /// When the loop plans to check next.
+    pub next_check_at: Option<Instant>,
     pub consecutive_failures: u32,
     /// How long the last crank took.
     pub crank_duration: Option<Duration>,
@@ -95,7 +101,8 @@ pub fn health(status: &Status, now: Instant, low_balance: u64) -> Health {
     let fresh = match (status.observation, status.observed_at) {
         (Some(o), Some(at)) => {
             let age = now.saturating_duration_since(at);
-            (age < FRESHNESS).then_some((o, age))
+            let planned = status.next_check_at.is_some_and(|next| now < next + FRESHNESS);
+            (age < FRESHNESS || planned).then_some((o, age))
         }
         _ => None,
     };
@@ -116,9 +123,9 @@ pub fn health(status: &Status, now: Instant, low_balance: u64) -> Health {
     if !o.holds_epoch() && into_epoch >= GRACE {
         let current = o.current.map_or("none".to_string(), |c| c.to_string());
         return red(format!(
-            "current is at epoch {current}, clock epoch {}, {} min into the epoch",
+            "current is at epoch {current}, clock epoch {}, {} s into the epoch",
             o.epoch,
-            into_epoch.as_secs() / 60
+            into_epoch.as_secs()
         ));
     }
     if o.balance < low_balance {
@@ -186,14 +193,33 @@ mod tests {
     }
 
     #[test]
-    fn behind_is_green_for_ten_minutes_of_epoch() {
+    fn green_while_sleeping_toward_a_planned_wake() {
+        // A day from the boundary the loop sleeps hours; that is not stale.
         let t = Instant::now();
-        // 1_400 slots = 560 s into the epoch when observed: still in grace 30 s later.
-        let h = health(&ok(obs(Some(9), 1_400, LOW), t), t + Duration::from_secs(30), LOW);
+        let mut s = ok(obs(Some(10), 5_000, LOW), t);
+        s.next_check_at = Some(t + Duration::from_secs(86_200));
+        assert_eq!(health(&s, t + Duration::from_secs(86_000), LOW).code, 200);
+        assert_eq!(health(&s, t + Duration::from_secs(86_200 + 179), LOW).code, 200);
+    }
+
+    #[test]
+    fn red_when_a_planned_wake_is_overdue() {
+        let t = Instant::now();
+        let mut s = ok(obs(Some(10), 5_000, LOW), t);
+        s.next_check_at = Some(t + Duration::from_secs(600));
+        let h = health(&s, t + Duration::from_secs(780), LOW);
+        assert_eq!((h.code, reason(&h)), (503, "last successful check was 780 s ago"));
+    }
+
+    #[test]
+    fn behind_is_green_for_one_minute_of_epoch() {
+        let t = Instant::now();
+        // 125 slots = 50 s into the epoch when observed: still in grace 5 s later.
+        let h = health(&ok(obs(Some(9), 125, LOW), t), t + Duration::from_secs(5), LOW);
         assert_eq!(h.code, 200);
-        // 40 s later the epoch is 600 s old (and the check is still fresh): red.
-        let h = health(&ok(obs(Some(9), 1_400, LOW), t), t + Duration::from_secs(40), LOW);
-        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 9, clock epoch 10, 10 min into the epoch"));
+        // 10 s later the epoch is 60 s old (and the check is still fresh): red.
+        let h = health(&ok(obs(Some(9), 125, LOW), t), t + Duration::from_secs(10), LOW);
+        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 9, clock epoch 10, 60 s into the epoch"));
     }
 
     #[test]
@@ -215,7 +241,7 @@ mod tests {
 
     #[test]
     fn grace_follows_the_measured_slot_duration() {
-        // Edgenet: 190 ms slots. 3_000 slots = 570 s: in grace; 3_200 = 608 s: red.
+        // Edgenet: 190 ms slots. 300 slots = 57 s: in grace; 320 = 60.8 s: red.
         let t = Instant::now();
         let edgenet = |slot_index| Observation {
             epoch: 337,
@@ -226,21 +252,21 @@ mod tests {
             slot_duration: Duration::from_millis(190),
             absolute_slot: 1,
         };
-        assert_eq!(health(&ok(edgenet(3_000), t), t, LOW).code, 200);
-        let h = health(&ok(edgenet(3_200), t), t, LOW);
-        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 336, clock epoch 337, 10 min into the epoch"));
+        assert_eq!(health(&ok(edgenet(300), t), t, LOW).code, 200);
+        let h = health(&ok(edgenet(320), t), t, LOW);
+        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 336, clock epoch 337, 60 s into the epoch"));
     }
 
     #[test]
     fn grace_uses_this_process_clock_when_slots_look_short() {
-        // A bad 20 ms sample, clamped to 100 ms, says 3_000 slots = 300 s into
-        // the epoch; but this process first saw the epoch 660 s ago.
+        // A bad 20 ms sample, clamped to 100 ms, says 300 slots = 30 s into
+        // the epoch; but this process first saw the epoch 70 s ago.
         let t = Instant::now();
-        let o = Observation { current: Some(9), slot_duration: Duration::from_millis(100), ..obs(Some(9), 3_000, LOW) };
+        let o = Observation { current: Some(9), slot_duration: Duration::from_millis(100), ..obs(Some(9), 300, LOW) };
         let mut s = ok(o, t);
-        s.record_success(o, t + Duration::from_secs(660));
-        let h = health(&s, t + Duration::from_secs(660), LOW);
-        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 9, clock epoch 10, 11 min into the epoch"));
+        s.record_success(o, t + Duration::from_secs(70));
+        let h = health(&s, t + Duration::from_secs(70), LOW);
+        assert_eq!((h.code, reason(&h)), (503, "current is at epoch 9, clock epoch 10, 70 s into the epoch"));
     }
 
     #[test]
