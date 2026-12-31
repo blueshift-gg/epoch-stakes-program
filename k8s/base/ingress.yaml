@@ -1,5 +1,6 @@
-# Public /health for the external uptime monitor. /metrics stays inside the
-# cluster (Prometheus scrapes the pod by annotation).
+# Public /${NETWORK}/health (the pod's /health) for the external uptime monitor,
+# on one host shared by every network. /metrics stays inside the cluster
+# (Prometheus scrapes the pod by annotation).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -7,13 +8,14 @@ metadata:
   labels:
     app: epoch-stakes-${NETWORK}
   annotations:
-    # Use Cloudflare Origin CA for end-to-end encryption
-    cert-manager.io/issuer: cloudflare-origin-ca
-    cert-manager.io/issuer-kind: OriginIssuer
+    # Cloudflare Origin CA, the cluster-wide issuer Afterglow added.
+    cert-manager.io/issuer: afterglow-origin-ca
+    cert-manager.io/issuer-kind: ClusterOriginIssuer
     cert-manager.io/issuer-group: cert-manager.k8s.cloudflare.com
     # Force SSL redirect for security
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /health
 spec:
   ingressClassName: nginx
   tls:
@@ -24,7 +26,7 @@ spec:
     - host: ${HOST}
       http:
         paths:
-          - path: /health
+          - path: /${NETWORK}/health
             pathType: Exact
             backend:
               service:
