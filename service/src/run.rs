@@ -9,7 +9,7 @@ use {
         alerts::{Alerts, describe, escape_html, redact, roll_message},
         health::Status,
         http::Shared,
-        schedule::{Observation, SLOT_DURATION, next_sleep, slot_duration_from_samples},
+        schedule::{Observation, SLOT_DURATION, WATCH_WINDOW, Wake, next_wake, slot_duration_from_samples, watch_interval},
         telegram::Notifier,
     },
     epoch_stakes_sdk::client::{CrankOutcome, EpochStakesClient, Error},
@@ -44,20 +44,16 @@ pub struct CheckFailure {
     pub crank_duration: Option<Duration>,
 }
 
-/// Read the clock epoch and `current`; crank if `current` is behind; read the
-/// payer balance last, since the crank is what spends it.
+/// How long to watch for the boundary slot before checking anyway (a slot
+/// estimate that ran ahead of the cluster).
+const WATCH_TIMEOUT: Duration = WATCH_WINDOW.saturating_mul(3);
+
+/// Read the clock epoch and `current`; crank if `current` is behind; then the
+/// payer balance, since the crank is what spends it, and the slot duration,
+/// which only times the next wake: neither delays a roll.
 // Built once per check: the size of the error doesn't matter.
 #[allow(clippy::result_large_err)]
 pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailure> {
-    // Best effort: without samples, the default estimate.
-    let slot_duration = match client.rpc().get_recent_performance_samples(Some(PERFORMANCE_SAMPLES)).await {
-        Ok(samples) => slot_duration_from_samples(samples.iter().map(|s| (s.num_slots, s.sample_period_secs))),
-        Err(e) => {
-            tracing::debug!("getRecentPerformanceSamples: {e}");
-            None
-        }
-    }
-    .unwrap_or(SLOT_DURATION);
     let mut outcome = None;
     let mut crank_duration = None;
     let work = async {
@@ -69,7 +65,7 @@ pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailu
             balance: 0,
             slot_index: info.slot_index,
             slots_in_epoch: info.slots_in_epoch,
-            slot_duration,
+            slot_duration: SLOT_DURATION,
             absolute_slot: info.absolute_slot,
         };
         if !observation.holds_epoch() {
@@ -87,9 +83,19 @@ pub async fn check(client: &EpochStakesClient) -> Result<CheckReport, CheckFailu
     }
     .await;
     let balance = client.rpc().get_balance(&client.payer()).await.map_err(Error::from);
+    // Best effort: without samples, the default estimate.
+    let slot_duration = match client.rpc().get_recent_performance_samples(Some(PERFORMANCE_SAMPLES)).await {
+        Ok(samples) => slot_duration_from_samples(samples.iter().map(|s| (s.num_slots, s.sample_period_secs))),
+        Err(e) => {
+            tracing::debug!("getRecentPerformanceSamples: {e}");
+            None
+        }
+    }
+    .unwrap_or(SLOT_DURATION);
     match (work, balance) {
         (Ok(mut observation), Ok(balance)) => {
             observation.balance = balance;
+            observation.slot_duration = slot_duration;
             Ok(CheckReport { observation, outcome, crank_duration })
         }
         (Err(error), balance) => Err(CheckFailure { error, balance: balance.ok(), outcome, crank_duration }),
@@ -189,18 +195,46 @@ pub async fn run(
     });
     loop {
         let result = check(&client).await;
-        let (messages, sleep) = {
+        let (messages, wake, slot_duration) = {
             let mut status = shared.status();
-            let messages = apply(result, &mut status, &mut alerts, &context, Instant::now());
-            (messages, next_sleep(status.observation.as_ref(), status.consecutive_failures))
+            let now = Instant::now();
+            let messages = apply(result, &mut status, &mut alerts, &context, now);
+            let wake = next_wake(status.observation.as_ref(), status.consecutive_failures);
+            status.next_check_at = Some(
+                now + match wake {
+                    Wake::After(sleep) => sleep,
+                    Wake::AtSlot(_) => WATCH_TIMEOUT,
+                },
+            );
+            (messages, wake, status.observation.map_or(SLOT_DURATION, |o| o.slot_duration))
         };
         for message in messages {
             if sender.send(message).is_err() {
                 tracing::error!("the alert task stopped");
             }
         }
-        tokio::time::sleep(sleep).await;
+        match wake {
+            Wake::After(sleep) => tokio::time::sleep(sleep).await,
+            Wake::AtSlot(slot) => watch_for(&client, slot, slot_duration).await,
+        }
     }
+}
+
+/// Return once the confirmed slot reaches `slot`, or after [`WATCH_TIMEOUT`]
+/// (the check that follows sorts out where the cluster really is). A failed
+/// read is retried at the next poll.
+async fn watch_for(client: &EpochStakesClient, slot: u64, slot_duration: Duration) {
+    let interval = watch_interval(slot_duration);
+    let deadline = Instant::now() + WATCH_TIMEOUT;
+    while Instant::now() < deadline {
+        match client.rpc().get_slot().await {
+            Ok(seen) if seen >= slot => return,
+            Ok(_) => {}
+            Err(e) => tracing::debug!("getSlot: {}", e),
+        }
+        tokio::time::sleep(interval).await;
+    }
+    tracing::info!("slot {slot} not reached after {} s of watching; checking anyway", WATCH_TIMEOUT.as_secs());
 }
 
 #[cfg(test)]

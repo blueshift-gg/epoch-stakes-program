@@ -11,12 +11,13 @@ pub const SLOT_DURATION: Duration = Duration::from_millis(400);
 /// the epoch by its own clock.
 pub const MIN_SLOT_DURATION: Duration = Duration::from_millis(100);
 pub const MAX_SLOT_DURATION: Duration = Duration::from_secs(1);
-/// Sleep between checks far from an epoch boundary.
-pub const NORMAL_INTERVAL: Duration = Duration::from_secs(60);
-/// Sleep between checks near a boundary, or while `current` is behind.
-pub const FAST_INTERVAL: Duration = Duration::from_secs(5);
-/// How long before the boundary checks speed up.
-pub const FAST_WINDOW: Duration = Duration::from_secs(30);
+/// How often to check while `current` is behind or nothing is known yet.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long before the estimated boundary to stop estimating and watch the
+/// slot instead.
+pub const WATCH_WINDOW: Duration = Duration::from_secs(5);
+/// Fastest slot poll while watching.
+pub const MIN_WATCH_INTERVAL: Duration = Duration::from_millis(50);
 /// First retry delay after a failed check; doubles up to [`MAX_BACKOFF`].
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -72,6 +73,11 @@ impl Observation {
         self.slots(self.slot_index)
     }
 
+    /// The first slot of the next epoch: exact, from the epoch schedule.
+    pub fn next_epoch_slot(&self) -> u64 {
+        self.absolute_slot.saturating_sub(self.slot_index) + self.slots_in_epoch
+    }
+
     /// Estimated time until the next epoch begins.
     pub fn until_boundary(&self) -> Duration {
         self.slots(self.slots_in_epoch.saturating_sub(self.slot_index))
@@ -82,22 +88,42 @@ impl Observation {
     }
 }
 
-/// How long to sleep before the next check, given the last successful
-/// observation and how many checks in a row have failed since.
-pub fn next_sleep(last: Option<&Observation>, consecutive_failures: u32) -> Duration {
+/// When to check next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// Sleep this long, then check.
+    After(Duration),
+    /// Watch the slot and check the moment it reaches this one.
+    AtSlot(u64),
+}
+
+/// When to check next, given the last successful observation and how many
+/// checks in a row have failed since.
+///
+/// Far from the boundary it sleeps half the estimated time left: each wake
+/// measures the slot duration again, so the estimate sharpens as the error
+/// it can carry shrinks, and an early boundary is still caught. Inside
+/// [`WATCH_WINDOW`] the clock estimate is dropped for the exact slot.
+pub fn next_wake(last: Option<&Observation>, consecutive_failures: u32) -> Wake {
     if consecutive_failures > 0 {
         let doublings = (consecutive_failures - 1).min(16);
-        return FIRST_BACKOFF.saturating_mul(1 << doublings).min(MAX_BACKOFF);
+        return Wake::After(FIRST_BACKOFF.saturating_mul(1 << doublings).min(MAX_BACKOFF));
     }
-    let Some(last) = last else { return FAST_INTERVAL };
-    if !last.holds_epoch() {
-        return FAST_INTERVAL;
-    }
+    let Some(last) = last.filter(|o| o.holds_epoch()) else { return Wake::After(POLL_INTERVAL) };
     let left = last.until_boundary();
-    if left <= FAST_WINDOW {
-        return FAST_INTERVAL;
+    if left <= WATCH_WINDOW {
+        Wake::AtSlot(last.next_epoch_slot())
+    } else if left <= WATCH_WINDOW * 2 {
+        Wake::After(left - WATCH_WINDOW)
+    } else {
+        Wake::After(left / 2)
     }
-    (left - FAST_WINDOW).clamp(FAST_INTERVAL, NORMAL_INTERVAL)
+}
+
+/// How often to read the slot while watching for the boundary: about twice
+/// a slot.
+pub fn watch_interval(slot_duration: Duration) -> Duration {
+    (slot_duration / 2).max(MIN_WATCH_INTERVAL)
 }
 
 #[cfg(test)]
@@ -108,33 +134,58 @@ mod tests {
         Observation { epoch: 10, current, balance: 1, slot_index, slots_in_epoch: 432_000, slot_duration: SLOT_DURATION, absolute_slot: 1 }
     }
 
-    #[test]
-    fn normal_interval_far_from_the_boundary() {
-        assert_eq!(next_sleep(Some(&obs(Some(10), 1_000)), 0), Duration::from_secs(60));
+    fn after(secs: u64) -> Wake {
+        Wake::After(Duration::from_secs(secs))
     }
 
     #[test]
-    fn wakes_as_the_fast_window_opens() {
-        // 200 slots left = 80 s: sleep 50 s, waking 30 s before the boundary.
-        assert_eq!(next_sleep(Some(&obs(Some(10), 432_000 - 200)), 0), Duration::from_secs(50));
-        // 80 slots left = 32 s: never below the fast interval.
-        assert_eq!(next_sleep(Some(&obs(Some(10), 432_000 - 80)), 0), Duration::from_secs(5));
+    fn the_boundary_slot_is_exact() {
+        // 500 slots into an epoch that began at slot 1,000,000.
+        let o = Observation { absolute_slot: 1_000_500, slot_index: 500, ..obs(Some(10), 500) };
+        assert_eq!(o.next_epoch_slot(), 1_000_000 + 432_000);
     }
 
     #[test]
-    fn fast_inside_the_window_and_while_behind() {
-        assert_eq!(next_sleep(Some(&obs(Some(10), 432_000 - 50)), 0), Duration::from_secs(5));
-        assert_eq!(next_sleep(Some(&obs(Some(9), 3)), 0), Duration::from_secs(5));
-        assert_eq!(next_sleep(Some(&obs(None, 3)), 0), Duration::from_secs(5));
-        assert_eq!(next_sleep(None, 0), Duration::from_secs(5));
+    fn sleeps_half_the_time_left() {
+        // 431,000 slots of 400 ms left = 172,400 s: wake at half.
+        assert_eq!(next_wake(Some(&obs(Some(10), 1_000)), 0), after(86_200));
+        // 50 slots = 20 s left: half is 10 s.
+        assert_eq!(next_wake(Some(&obs(Some(10), 432_000 - 50)), 0), after(10));
+    }
+
+    #[test]
+    fn wakes_as_the_watch_window_opens() {
+        // 20 slots = 8 s left: halving would undershoot the window; sleep to it.
+        assert_eq!(next_wake(Some(&obs(Some(10), 432_000 - 20)), 0), after(3));
+    }
+
+    #[test]
+    fn watches_the_slot_inside_the_window() {
+        // 10 slots = 4 s left, in an epoch that began at slot 1,000,000.
+        let o = Observation { absolute_slot: 1_431_990, ..obs(Some(10), 432_000 - 10) };
+        assert_eq!(next_wake(Some(&o), 0), Wake::AtSlot(1_432_000));
+    }
+
+    #[test]
+    fn polls_every_second_while_behind_or_unknown() {
+        assert_eq!(next_wake(Some(&obs(Some(9), 3)), 0), after(1));
+        assert_eq!(next_wake(Some(&obs(None, 3)), 0), after(1));
+        assert_eq!(next_wake(None, 0), after(1));
+    }
+
+    #[test]
+    fn the_watch_polls_about_twice_a_slot() {
+        assert_eq!(watch_interval(Duration::from_millis(400)), Duration::from_millis(200));
+        assert_eq!(watch_interval(Duration::from_millis(190)), Duration::from_millis(95));
+        assert_eq!(watch_interval(Duration::from_millis(40)), Duration::from_millis(50));
     }
 
     #[test]
     fn backoff_doubles_to_thirty_seconds() {
         let o = obs(Some(10), 1_000);
-        let got: Vec<u64> = (1..=7).map(|n| next_sleep(Some(&o), n).as_secs()).collect();
-        assert_eq!(got, [1, 2, 4, 8, 16, 30, 30]);
-        assert_eq!(next_sleep(Some(&o), u32::MAX), Duration::from_secs(30));
+        let got: Vec<Wake> = (1..=7).map(|n| next_wake(Some(&o), n)).collect();
+        assert_eq!(got, [after(1), after(2), after(4), after(8), after(16), after(30), after(30)]);
+        assert_eq!(next_wake(Some(&o), u32::MAX), after(30));
     }
 
     #[test]
@@ -169,10 +220,11 @@ mod tests {
     #[test]
     fn timing_uses_the_measured_slot_duration() {
         assert_eq!(edgenet(3_000).since_epoch_start(), Duration::from_secs(570));
-        // 200 slots left = 38 s: sleep 8 s, waking 30 s before the boundary.
-        assert_eq!(next_sleep(Some(&edgenet(9_000 - 200)), 0), Duration::from_secs(8));
-        assert_eq!(next_sleep(Some(&edgenet(9_000 - 100)), 0), Duration::from_secs(5));
-        assert_eq!(next_sleep(Some(&edgenet(100)), 0), Duration::from_secs(60));
+        // 200 slots left = 38 s: half. 50 slots = 9.5 s: sleep to the window.
+        assert_eq!(next_wake(Some(&edgenet(9_000 - 200)), 0), after(19));
+        assert_eq!(next_wake(Some(&edgenet(9_000 - 50)), 0), Wake::After(Duration::from_millis(4_500)));
+        // 8,900 slots = 1,691 s: half.
+        assert_eq!(next_wake(Some(&edgenet(100)), 0), Wake::After(Duration::from_millis(845_500)));
     }
 
     #[test]
