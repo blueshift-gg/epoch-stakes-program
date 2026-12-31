@@ -10,8 +10,10 @@
 
 use {
     clap::Parser,
-    epoch_stakes_sdk::client::{CrankOutcome, EpochStakesClient},
-    solana_keypair::Keypair,
+    epoch_stakes_sdk::{
+        cli::{load_keypair, optional_pubkey},
+        client::{CrankOutcome, EpochStakesClient},
+    },
     solana_signer::Signer,
     std::{process::ExitCode, sync::Arc, time::Duration},
 };
@@ -66,32 +68,17 @@ async fn dump_list(client: &EpochStakesClient, path: &str) -> Result<(), String>
     Ok(())
 }
 
-fn load_keypair(value: &str) -> Result<Keypair, String> {
-    let json = if value.trim_start().starts_with('[') {
-        value.to_string()
-    } else {
-        let path = shellexpand(value);
-        std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?
-    };
-    let bytes: Vec<u8> = serde_json::from_str(&json).map_err(|e| format!("parsing keypair: {e}"))?;
-    Keypair::try_from(bytes.as_slice()).map_err(|e| format!("invalid keypair: {e}"))
-}
-
-fn shellexpand(path: &str) -> String {
-    match (path.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
-        _ => path.to_string(),
-    }
-}
-
 async fn run_once(client: &EpochStakesClient) -> bool {
     match client.crank().await {
         Ok(CrankOutcome::UpToDate { epoch }) => {
             println!("up to date: epoch {epoch}");
             true
         }
-        Ok(CrankOutcome::Updated { epoch, entries, signature }) => {
-            println!("updated: epoch {epoch}, {entries} vote accounts, signature {signature}");
+        Ok(CrankOutcome::Updated { list, signature, buffer_left_open }) => {
+            println!("updated: epoch {}, {} vote accounts, signature {signature}", list.epoch, list.entries.len());
+            if let Some(e) = buffer_left_open {
+                eprintln!("warning: the buffer was left open (rerun to close it): {e}");
+            }
             true
         }
         Err(e) => {
@@ -115,10 +102,9 @@ async fn main() -> ExitCode {
     client.priority_fee = args.priority_fee;
     client.quote_batch = args.quote_batch;
     // An unset CI variable arrives as an empty string.
-    match args.sigmabuffer.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::parse) {
-        None => {}
-        Some(Ok(program)) => client.sigmabuffer = Some(program),
-        Some(Err(e)) => {
+    match optional_pubkey(args.sigmabuffer.as_deref()) {
+        Ok(program) => client.sigmabuffer = program,
+        Err(e) => {
             eprintln!("invalid --sigmabuffer: {e}");
             return ExitCode::FAILURE;
         }

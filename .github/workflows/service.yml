@@ -1,0 +1,93 @@
+# Release and deploy epoch-stakes-service. A push to a branch never deploys.
+#   1. Push a tag service-vX.Y.Z on master: tests, builds and pushes that image.
+#   2. Run this workflow by hand with a version and a network: deploys that
+#      image to that one network, with master's manifests and k8s/networks
+#      values. A new network needs no release. An older version is a rollback.
+# Secrets: the GitHub environment named after the network (docs/service-setup.md).
+# Mainnet's environment has required reviewers.
+name: Service
+
+on:
+  push:
+    tags: ["service-v*"]
+  workflow_dispatch:
+    inputs:
+      network:
+        description: "Network to deploy to (a file in k8s/networks: devnet, testnet, edgenet, mainnet)"
+        required: true
+        type: string
+      version:
+        description: Released version, e.g. 0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Version from the tag, and the tag on master
+        id: version
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          version=${GITHUB_REF_NAME#service-v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $GITHUB_REF_NAME: expected service-vX.Y.Z" >&2; exit 1; }
+          git merge-base --is-ancestor HEAD origin/master || { echo "$GITHUB_REF_NAME is not on master" >&2; exit 1; }
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPOSITORY,,}-service" >>"$GITHUB_OUTPUT"
+
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+
+      - name: Test
+        run: cargo test --locked -p epoch-stakes-service -p epoch-stakes-sdk --lib
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: A released version is never rebuilt
+        env:
+          REF: ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
+        run: |
+          if docker buildx imagetools inspect "$REF" >/dev/null 2>&1; then echo "$REF exists already" >&2; exit 1; fi
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: service/Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=service
+          cache-to: type=gha,mode=max,scope=service
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/service-deploy.yml
+    with:
+      network: ${{ inputs.network }}
+      version: ${{ inputs.version }}
+    # The environment's: DEPLOY_KUBECONFIG, CRANK_KEYPAIR, RPC_URL, and
+    # optionally TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.
+    secrets: inherit

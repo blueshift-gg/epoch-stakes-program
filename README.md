@@ -78,6 +78,9 @@ idl/         codama.json: the Codama IDL, generated from the program's annotatio
 sdk/rust/    epoch-stakes-sdk: decode, instruction builders, async client
 sdk/ts/      epoch-stakes-sdk (npm): Codama-generated client + helpers + crank CLI
 crank/       epoch-stakes-crank: Rust CLI (one-shot or --watch)
+service/     epoch-stakes-service: the production crank, one process per network,
+             with Telegram alerts, /health and /metrics
+k8s/         the service's manifests (base/) and per-network values (networks/)
 scripts/     e2e.sh: end-to-end test on a local validator with short epochs;
              fetch-mainnet-fixture.sh: refresh the mainnet snapshot for the Mollusk test
 ```
@@ -88,7 +91,7 @@ scripts/     e2e.sh: end-to-end test on a local validator with short epochs;
 cargo build-sbf --manifest-path program/Cargo.toml   # also regenerates idl/
 cargo test --workspace
 (cd sdk/ts && npm ci && npm run generate && npm test)  # generate after IDL changes
-scripts/e2e.sh                                        # local validator, both cranks
+scripts/e2e.sh                                        # local validator, both cranks and the service
 ```
 
 `cargo test --workspace` includes a mainnet-scale run in Mollusk (`sdk/rust/tests/mainnet.rs`). It
@@ -141,15 +144,111 @@ The buffer is one of two kinds:
 grows the accounts if needed, and publishes. Safe to run on any schedule, from any number of
 machines.
 
-- **Production:** [blueshift-gg/epoch-stakes-crank](https://github.com/blueshift-gg/epoch-stakes-crank)
-  keeps mainnet, devnet and testnet current from a GitHub Actions cron job, with Telegram alerts.
-  It needs a single keypair, and deploys and uses its own
-  [sigmabuffer](https://github.com/blueshift-gg/nanobuffer).
+- **Production:** `epoch-stakes-service` (below), one pod per network (mainnet, devnet,
+  testnet, edgenet) in Blueshift k8s. Each network's `/health` is on the uptime monitor, and alerts go to
+  Telegram.
+- **Manual runs:** [blueshift-gg/epoch-stakes-crank](https://github.com/blueshift-gg/epoch-stakes-crank)
+  is a GitHub Actions workflow anyone in the org can run by hand for every cluster. It uses its
+  own keypair and [sigmabuffer](https://github.com/blueshift-gg/nanobuffer), never the service's,
+  so the two never share a buffer. (Its 30-minute schedule stays until the service has run on every
+  network.)
 - **Self-hosted:** `epoch-stakes-crank --url <rpc> --keypair <file> [--sigmabuffer <program>]
   --watch 600` (Rust), or `node sdk/ts/dist/bin/crank.js --watch 600` with the same flags.
 - **Your own list account:** `--dump-list <file>` (or `-` for stdout) writes this epoch's
   canonical list as raw 32-byte addresses and exits without sending anything. Write those bytes
   to any account, and anyone can call `update` with it and the offset of the list.
+
+### epoch-stakes-service
+
+A small Rust process per network. It reads the clock epoch and `current` every 60 seconds, and
+every 5 seconds from 30 seconds before an epoch boundary until `current` holds the new epoch. It
+turns slots into time with the cluster's measured slot duration (`getRecentPerformanceSamples`,
+clamped to 100 ms to 1 s, 400 ms if unavailable), since networks differ: edgenet's 9,000-slot
+epochs of about 190 ms last about 28 minutes. When `current` is behind it cranks, retrying
+failures with backoff (1 s doubling to 30 s). A check also fails if the RPC node's slot has not
+advanced for a minute (a stuck node still answers).
+
+It sends the GitHub crank's Telegram alerts, with alert state kept in memory (a restart may repeat
+one alert):
+
+- 🔄 the stake set rolled (with validator count, total stake and top-N for each threshold);
+- ⚠️ low balance, at most once a day, and again at once after a top-up and a new drop;
+- ❌ a failure from its second check in a row (or after a minute), once per distinct failure per
+  6 hours, so retries and alternating errors don't flood (numbers and addresses in the error are
+  ignored when comparing); ✅ when it recovers, only if a ❌ went out.
+
+Errors are redacted before they leave the process (logs, Telegram, `/health`): the RPC URL, and any
+other URL, becomes `<rpc>`, since RPC URLs often carry an API key. After a roll, a buffer that
+could not be closed is mentioned in the 🔄 alert; at startup the service closes its sigmabuffer
+buffers for the current and previous epoch if any were left open, refunding their rent. It exits
+cleanly on SIGTERM.
+
+It does not deploy its sigmabuffer: setup does that once with the TS crank, which sends the 🛠
+alert.
+
+`GET /health` (port 8080) answers **200** `{"epoch":N,"current":N,"balance_sol":x}` when the last
+successful check is less than 3 minutes old and `current` holds the clock epoch (or the epoch began
+less than 10 minutes ago, by the slot estimate but never less than this process has itself seen of
+the epoch) and the balance is at or above the threshold. Otherwise **503**
+`{"reason":"..."}`: the check is failing, `current` is behind past the grace period, or the
+balance is low. `GET /metrics` serves Prometheus gauges labeled with the network:
+`epoch_stakes_clock_epoch`, `epoch_stakes_current_epoch`, `epoch_stakes_lag_epochs`,
+`epoch_stakes_payer_balance_lamports`, `epoch_stakes_slot_duration_seconds`,
+`epoch_stakes_last_success_age_seconds`, `epoch_stakes_crank_duration_seconds` and
+`epoch_stakes_check_failures_consecutive`.
+
+| Variable (flag) | |
+|---|---|
+| `RPC_URL` (`--url`) | required; no default |
+| `CRANK_KEYPAIR` (`--keypair`) | required: the JSON byte array, or a path to a file holding one |
+| `NETWORK` (`--network`) | required: `mainnet`, `devnet`, `testnet` or `edgenet` (others get no explorer links) |
+| `SIGMABUFFER` | this key's sigmabuffer program; unset: a loader-v3 buffer |
+| `REQUIRE_SIGMABUFFER` | `true` refuses to start without `SIGMABUFFER` (set in k8s: a loader-v3 buffer a crash leaves open can't be found again) |
+| `PRIORITY_FEE` | micro-lamports per compute unit; unset: none |
+| `QUOTE_BATCH` | addresses per quote; default 120 |
+| `LOW_BALANCE_SOL` | alert and `/health` threshold; default 0.5 |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | both or neither; neither: alerts go to the log only |
+| `TELEGRAM_API_URL` | default `https://api.telegram.org` |
+| `PORT` | default 8080 |
+| `RUST_LOG` | default `info` |
+
+An empty value counts as unset.
+
+```sh
+RPC_URL=https://api.devnet.solana.com CRANK_KEYPAIR=~/keys/crank.json NETWORK=devnet \
+  cargo run -p epoch-stakes-service
+```
+
+**Deploying it.** `.github/workflows/service.yml`. A push to a branch never deploys.
+
+1. Push a tag `service-vX.Y.Z` on `master`: it tests the service and the Rust SDK and pushes
+   `ghcr.io/<repo>-service:X.Y.Z`. A released version is never rebuilt.
+2. Run the workflow by hand with a `network` and a `version` (`gh workflow run service.yml -f
+   network=devnet -f version=0.1.0`). It deploys that image, by digest, with master's `k8s/base`
+   and `k8s/networks/<network>.env` (`HOST`, `SIGMABUFFER`, which must be set, `PRIORITY_FEE`,
+   `LOW_BALANCE_SOL`), so a new network or a changed value needs no release. It runs in the GitHub
+   environment named after the network, writes the k8s secret `epoch-stakes-<network>`, waits for
+   the rollout, then polls the pod's `/health` until it is 200 (5 minutes at most).
+
+Each network has its own namespace, `epoch-stakes-<network>`, made once by
+`k8s/setup/namespace.sh` with a deployer that can change nothing outside it. Its public `/health` is
+`https://epoch-stakes.blueshift.gg/<network>/health`.
+
+**Give the `mainnet` environment required reviewers** (Settings → Environments → mainnet → Required
+reviewers), so a mainnet deploy waits for a person to approve it.
+
+| Secret (each network's environment: `devnet`, `testnet`, `edgenet`, `mainnet`) | |
+|---|---|
+| `DEPLOY_KUBECONFIG` | the namespace's deployer, as `k8s/setup/namespace.sh` writes it |
+| `CRANK_KEYPAIR` | the crank key (`epochww…`), as a JSON byte array |
+| `RPC_URL` | this network's RPC |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | optional, both or neither |
+
+The pod runs with `replicas: 1` and `strategy: Recreate`. Its liveness probe is a TCP check, not
+`/health`, so a low balance never restarts it, and there is no readiness probe, so a red pod still
+serves its reason through the ingress, which exposes only `/health`. Prometheus scrapes `/metrics`
+by pod annotation. Keep the crank key's balance small (a few SOL per network). `docs/service-setup.md` walks
+through setting up a network.
 
 ### Costs (mainnet, about 690 staked validators)
 

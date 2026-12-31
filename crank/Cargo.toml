@@ -8,7 +8,6 @@ edition.workspace = true
 [dependencies]
 epoch-stakes-sdk = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
-serde_json = "1"
 solana-keypair = { workspace = true }
 solana-signer = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

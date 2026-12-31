@@ -1,0 +1,104 @@
+# One pod per network: the same manifest with k8s/networks/${NETWORK}.env.
+# Exactly one replica, replaced rather than rolled: two cranks for one network
+# would only race each other (harmlessly, but for nothing).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: epoch-stakes-${NETWORK}
+  labels:
+    app: epoch-stakes-${NETWORK}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: epoch-stakes-${NETWORK}
+  template:
+    metadata:
+      labels:
+        app: epoch-stakes-${NETWORK}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: epoch-stakes-service
+          image: ${REGISTRY}/${IMAGE_NAME}:${TAG}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: NETWORK
+              value: "${NETWORK}"
+            - name: PORT
+              value: "8080"
+            # Required here: a loader-v3 buffer's address is random, so one a
+            # crash leaves open could never be found again to refund its rent.
+            - name: SIGMABUFFER
+              value: "${SIGMABUFFER}"
+            - name: REQUIRE_SIGMABUFFER
+              value: "true"
+            # Micro-lamports per compute unit; empty means none.
+            - name: PRIORITY_FEE
+              value: "${PRIORITY_FEE}"
+            # Alert, and turn /health red, below this many SOL; empty means 0.5.
+            - name: LOW_BALANCE_SOL
+              value: "${LOW_BALANCE_SOL}"
+            - name: RUST_LOG
+              value: "info"
+            - name: RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: epoch-stakes-${NETWORK}
+                  key: rpc-url
+            # The JSON byte array itself, not a path.
+            - name: CRANK_KEYPAIR
+              valueFrom:
+                secretKeyRef:
+                  name: epoch-stakes-${NETWORK}
+                  key: crank-keypair
+            # Without both, alerts go to the log only.
+            - name: TELEGRAM_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: epoch-stakes-${NETWORK}
+                  key: telegram-bot-token
+                  optional: true
+            - name: TELEGRAM_CHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: epoch-stakes-${NETWORK}
+                  key: telegram-chat-id
+                  optional: true
+          # Liveness only checks the process serves at all. /health must not be
+          # the liveness probe: a low balance would restart the pod forever and
+          # repeat its alerts. No readiness probe, so a red pod still serves its
+          # reason to the uptime monitor through the ingress.
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      imagePullSecrets:
+        - name: ghcr-secret

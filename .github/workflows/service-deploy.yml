@@ -1,0 +1,153 @@
+# Deploy one released version of epoch-stakes-service to one network, in the
+# GitHub environment named after it. Called by service.yml.
+name: Deploy one network
+
+on:
+  workflow_call:
+    inputs:
+      network:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    # The workflow that holds the secrets is master's.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.network }}
+    concurrency:
+      group: deploy-service-${{ inputs.network }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      NETWORK_NAME: ${{ inputs.network }}
+      VERSION: ${{ inputs.version }}
+      REPOSITORY: ${{ github.repository }}
+    steps:
+      # Master's manifests and network values; the version picks only the image.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check the network and the release
+        run: |
+          case $NETWORK_NAME in *[!a-z0-9-]* | '') echo "bad network name: $NETWORK_NAME" >&2; exit 1 ;; esac
+          env="k8s/networks/$NETWORK_NAME.env"
+          [ -f "$env" ] || { echo "no $env on master" >&2; exit 1; }
+          # shellcheck disable=SC1090
+          (set -a; . "$env"; [ "$NETWORK" = "$NETWORK_NAME" ] || { echo "$env sets NETWORK=$NETWORK" >&2; exit 1; }
+           [ -n "$SIGMABUFFER" ] || { echo "$env: SIGMABUFFER is empty" >&2; exit 1; }
+           [ -n "$HOST" ] || { echo "$env: HOST is empty" >&2; exit 1; })
+          tag="refs/tags/service-v$VERSION"
+          git rev-parse -q --verify "$tag" >/dev/null || { echo "no release service-v$VERSION" >&2; exit 1; }
+          git merge-base --is-ancestor "$tag" HEAD || { echo "service-v$VERSION is not on master" >&2; exit 1; }
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find the image
+        id: image
+        run: |
+          image="ghcr.io/${REPOSITORY,,}-service"
+          digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{.Manifest.Digest}}')
+          [[ "$digest" == sha256:* ]] || { echo "no digest for $image:$VERSION" >&2; exit 1; }
+          echo "image=$image" >>"$GITHUB_OUTPUT"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+      - name: Deploy
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          # Not called KUBE_CONFIG: a missing one must fail, not fall back to
+          # a repository or organization secret that can change the whole cluster.
+          DEPLOY_KUBECONFIG: ${{ secrets.DEPLOY_KUBECONFIG }}
+          CRANK_KEYPAIR: ${{ secrets.CRANK_KEYPAIR }}
+          RPC_URL: ${{ secrets.RPC_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for v in DEPLOY_KUBECONFIG CRANK_KEYPAIR RPC_URL; do
+            [ -n "${!v}" ] || { echo "$v is not set in the $NETWORK_NAME environment" >&2; exit 1; }
+          done
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          printf '%s' "$DEPLOY_KUBECONFIG" >"$KUBECONFIG"
+          app="epoch-stakes-$NETWORK_NAME"
+
+          # Files, not arguments: secrets stay out of the process list.
+          s="$RUNNER_TEMP/secret"
+          mkdir "$s"
+          printf '%s' "$CRANK_KEYPAIR" >"$s/crank-keypair"
+          printf '%s' "$RPC_URL" >"$s/rpc-url"
+          # Telegram only when both are set; otherwise alerts go to the log.
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            printf '%s' "$TELEGRAM_BOT_TOKEN" >"$s/telegram-bot-token"
+            printf '%s' "$TELEGRAM_CHAT_ID" >"$s/telegram-chat-id"
+          fi
+          kubectl create secret generic "$app" --from-file="$s" --dry-run=client -o yaml | kubectl apply -f -
+          rm -rf "$s"
+
+          set -a
+          # shellcheck disable=SC1090
+          . "k8s/networks/$NETWORK_NAME.env"
+          set +a
+          # The image by digest: the deployment template's ${REGISTRY}/${IMAGE_NAME}:${TAG}.
+          export REGISTRY=ghcr.io IMAGE_NAME="${IMAGE#ghcr.io/}" TAG="$VERSION@$DIGEST"
+          # Only these variables: anything else that looks like $X stays as written.
+          # shellcheck disable=SC2016
+          for f in deployment service ingress; do
+            envsubst '${REGISTRY} ${IMAGE_NAME} ${TAG} ${NETWORK} ${HOST} ${SIGMABUFFER} ${PRIORITY_FEE} ${LOW_BALANCE_SOL}' \
+              <"k8s/base/$f.yaml" | kubectl apply -f -
+          done
+          # The secret may have changed with the same manifest: restart to read it.
+          kubectl rollout restart "deployment/$app"
+          if ! kubectl rollout status "deployment/$app" --timeout=5m; then
+            kubectl get pods >&2 || true
+            kubectl logs "deployment/$app" --tail=50 >&2 || true
+            exit 1
+          fi
+
+      # A running pod is not a working crank: wait for the pod's own /health.
+      - name: Wait for /health
+        env:
+          DEPLOY_KUBECONFIG: ${{ secrets.DEPLOY_KUBECONFIG }}
+        run: |
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          printf '%s' "$DEPLOY_KUBECONFIG" >"$KUBECONFIG"
+          # kubectl picks a free port, and a tunnel that died (a pod restart) is
+          # opened again.
+          pf='' port='' code=''
+          trap '[ -z "$pf" ] || kill "$pf" 2>/dev/null || true' EXIT
+          for _ in $(seq 60); do
+            if [ -z "$pf" ] || ! kill -0 "$pf" 2>/dev/null; then
+              : >"$RUNNER_TEMP/pf.log"
+              kubectl port-forward "deployment/epoch-stakes-$NETWORK_NAME" :8080 >"$RUNNER_TEMP/pf.log" 2>&1 &
+              pf=$!
+              sleep 3
+              port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$RUNNER_TEMP/pf.log")
+            fi
+            if [ -z "$port" ]; then kill "$pf" 2>/dev/null || true; pf=''; sleep 2; continue; fi
+            code=$(curl -s -m 10 -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "http://127.0.0.1:$port/health" || true)
+            if [ "$code" = 200 ]; then
+              echo "/health: $(cat "$RUNNER_TEMP/health.json")"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "/health is not green after 5 minutes: $code $(cat "$RUNNER_TEMP/health.json" 2>/dev/null)" >&2
+          cat "$RUNNER_TEMP/pf.log" >&2
+          kubectl logs "deployment/epoch-stakes-$NETWORK_NAME" --tail=50 >&2 || true
+          exit 1
