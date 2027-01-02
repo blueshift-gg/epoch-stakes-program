@@ -127,3 +127,21 @@ fn state_account_addresses_are_pinned() {
         }
     }
 }
+
+/// What a wallet shows before signing (Solana Clear Signing): every
+/// instruction has a title, and a sentence only names its own accounts and
+/// arguments (a wallet drops a sentence it cannot fill in).
+#[test]
+fn intents() {
+    let idl = idl();
+    for ix in idl["program"]["instructions"].as_array().unwrap() {
+        let display = &ix["display"];
+        assert!(display["intent"].is_string(), "{}", ix["name"]);
+        let sentence = display["interpolatedIntent"].as_str().unwrap_or_default();
+        for placeholder in sentence.split("${").skip(1) {
+            let (path, _) = placeholder.split_once('}').unwrap();
+            let (root, name) = path.split_once('.').unwrap();
+            named(&ix[if root == "data" { "arguments" } else { root }], name);
+        }
+    }
+}

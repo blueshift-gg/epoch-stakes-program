@@ -153,6 +153,10 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Current Epoch Stakes"
             }
           },
           {
@@ -166,6 +170,10 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Previous Epoch Stakes"
             }
           },
           {
@@ -175,7 +183,11 @@
             "isSigner": false,
             "docs": [
               "Any account (any owner) whose data holds the address list at `offset`."
-            ]
+            ],
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Vote Account List"
+            }
           }
         ],
         "arguments": [
@@ -191,6 +203,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 0
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -200,6 +216,10 @@
               "kind": "numberTypeNode",
               "format": "u32",
               "endian": "le"
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "List Starts At Byte"
             }
           }
         ],
@@ -209,7 +229,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Update epoch stakes",
+          "interpolatedIntent": "Update the onchain stake set to the current epoch, from the list in ${accounts.addressList}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -238,6 +263,10 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Current Epoch Stakes"
             }
           },
           {
@@ -251,6 +280,10 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Previous Epoch Stakes"
             }
           },
           {
@@ -261,6 +294,10 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "11111111111111111111111111111111"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -277,6 +314,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 1
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -286,6 +327,10 @@
               "kind": "numberTypeNode",
               "format": "u32",
               "endian": "le"
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "Target Size In Bytes"
             }
           }
         ],
@@ -295,7 +340,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Grow epoch stakes accounts",
+          "interpolatedIntent": "Grow the epoch stakes accounts towards ${data.targetLen} bytes each, rent paid by ${accounts.payer}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -313,6 +363,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 2
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -326,6 +380,10 @@
               "count": {
                 "kind": "remainderCountNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "Vote Accounts"
             }
           }
         ],
@@ -335,7 +393,11 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Quote epoch stakes"
+        }
       }
     ],
     "pdas": [

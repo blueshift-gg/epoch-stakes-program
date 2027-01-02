@@ -3,7 +3,7 @@
 //! A permissionless, verifiable onchain copy of the current (and previous)
 //! epoch's vote account stake distribution.
 //!
-//! Anyone may call [`instructions::update`] once per epoch with an account
+//! Anyone may call [`Instruction::Update`] once per epoch with an account
 //! whose data is a list of vote account addresses. The program accepts the
 //! list only if it is *exactly* the set of staked vote accounts for the
 //! current epoch, in canonical order:
@@ -31,8 +31,8 @@ pub mod state;
 
 pub use {error::Error, pda::*, state::*};
 
-use instructions::*;
-use pinocchio::{AccountView, Address, ProgramResult, error::ProgramError};
+use instructions::Instruction;
+use pinocchio::{AccountView, Address, ProgramResult};
 
 #[cfg(not(feature = "no-entrypoint"))]
 mod entrypoint {
@@ -51,13 +51,5 @@ pub fn process_instruction(
     accounts: &mut [AccountView],
     instruction_data: &[u8],
 ) -> ProgramResult {
-    let (disc, instruction_data) = instruction_data
-        .split_first()
-        .ok_or(ProgramError::InvalidInstructionData)?;
-    match *disc {
-        discriminator::UPDATE => Update::process(accounts, instruction_data),
-        discriminator::GROW => Grow::process(accounts, instruction_data),
-        discriminator::QUOTE => Quote::process(accounts, instruction_data),
-        _ => Err(ProgramError::InvalidInstructionData),
-    }
+    Instruction::parse(accounts, instruction_data)?.execute()
 }
