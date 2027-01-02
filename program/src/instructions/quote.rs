@@ -28,8 +28,10 @@ pub const MAX_QUOTE_ADDRESSES: usize = 1024 / 8;
 #[derive(CodamaInstruction)]
 #[codama(argument("discriminator", number(u8), value = 2))]
 #[codama(discriminator(field = "discriminator"))]
+#[codama(display(intent = "Quote epoch stakes"))]
 pub struct Quote<'a> {
     #[codama(type = array(public_key, remainder_count))]
+    #[codama(display(label = "Vote Accounts"))]
     addresses: &'a [u8],
 }
 

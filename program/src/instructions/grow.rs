@@ -27,19 +27,24 @@ use crate::{
 #[derive(CodamaInstruction)]
 #[codama(argument("discriminator", number(u8), value = 1))]
 #[codama(discriminator(field = "discriminator"))]
+#[codama(display(
+    intent = "Grow epoch stakes accounts",
+    interpolated_intent = "Grow the epoch stakes accounts towards ${data.targetLen} bytes each, rent paid by ${accounts.payer}"
+))]
 pub struct Grow<'a> {
     #[codama(account(signer, writable, default_value = payer, docs = "Pays for rent of the added space."))]
     payer: &'a mut AccountView,
-    #[codama(account(writable, default_value = public_key("9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"), docs = "`[\"stake\", \"current\"]` PDA."))]
+    #[codama(account(writable, default_value = public_key("9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"), docs = "`[\"stake\", \"current\"]` PDA.", display(label = "Current Epoch Stakes")))]
     current: &'a mut AccountView,
-    #[codama(account(writable, default_value = public_key("526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y"), docs = "`[\"stake\", \"previous\"]` PDA."))]
+    #[codama(account(writable, default_value = public_key("526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y"), docs = "`[\"stake\", \"previous\"]` PDA.", display(label = "Previous Epoch Stakes")))]
     previous: &'a mut AccountView,
     /// Only invoked through CPI; kept so the IDL lists it.
     #[allow(dead_code)]
-    #[codama(account(default_value = program("system")))]
+    #[codama(account(default_value = program("system"), display(skip = always)))]
     system_program: &'a mut AccountView,
     /// Desired data length of each state account.
     #[codama(type = number(u32))]
+    #[codama(display(label = "Target Size In Bytes"))]
     target_len: usize,
 }
 

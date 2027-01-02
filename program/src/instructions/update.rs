@@ -27,18 +27,24 @@ use crate::{
 #[derive(CodamaInstruction)]
 #[codama(argument("discriminator", number(u8), value = 0))]
 #[codama(discriminator(field = "discriminator"))]
+#[codama(display(
+    intent = "Update epoch stakes",
+    interpolated_intent = "Update the onchain stake set to the current epoch, from the list in ${accounts.addressList}"
+))]
 pub struct Update<'a> {
-    #[codama(account(writable, default_value = public_key("9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"), docs = "`[\"stake\", \"current\"]` PDA."))]
+    #[codama(account(writable, default_value = public_key("9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"), docs = "`[\"stake\", \"current\"]` PDA.", display(label = "Current Epoch Stakes")))]
     current: &'a mut AccountView,
-    #[codama(account(writable, default_value = public_key("526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y"), docs = "`[\"stake\", \"previous\"]` PDA."))]
+    #[codama(account(writable, default_value = public_key("526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y"), docs = "`[\"stake\", \"previous\"]` PDA.", display(label = "Previous Epoch Stakes")))]
     previous: &'a mut AccountView,
     #[codama(account(
-        docs = "Any account (any owner) whose data holds the address list at `offset`."
+        docs = "Any account (any owner) whose data holds the address list at `offset`.",
+        display(label = "Vote Account List")
     ))]
     address_list: &'a mut AccountView,
     /// Byte offset of the address list within `address_list`'s data. The
     /// program also accepts it being omitted entirely (= 0).
     #[codama(type = number(u32))]
+    #[codama(display(label = "List Starts At Byte"))]
     offset: usize,
 }
 
